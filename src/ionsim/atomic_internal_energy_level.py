@@ -481,6 +481,7 @@ def compute_hyperfine_clebsch_gordan_coefficient(ground_level: AtomicInternalEne
     return compute_multipole_amplitude(ground_level, excited_level, multipole_order, q, include_J_J_prime_matrix_element=False)
 
 
+# TODO: Add method to estimate it from lifetime info 
 def reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> float | None:
     """ E1 reduced matrix element <J_ground || e r || J_excited> / (e a0) in Steck's convention, or None if not available.
 
