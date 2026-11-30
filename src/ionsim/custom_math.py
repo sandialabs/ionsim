@@ -31,7 +31,7 @@ def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | Non
         A is a matrix multiplying a matrix of interest on the left.
         B is a matrix multiplying a matrix of interest on the right.
 
-        A, Y, B are each N G N matrices, 
+        A, Y, B are each N x N matrices, 
             O is a N^2 x N^2 matrix,
             y is a column vector with N^2 entries.  
 

@@ -244,10 +244,13 @@ class State:
         matches = [i for i, dof in enumerate(dofs) if dof is degree_of_freedom]
         if not matches:
             raise IonSimError(f'Degree of freedom to trace out {degree_of_freedom} is not in the basis.')
+        if len(matches) > 1:
+            raise IonSimError(f'Degree of freedom to trace out {degree_of_freedom} appears {len(matches)} times in the basis.')
+        index_of_dof = matches[0]
         dims = [len(dof.energy_levels) for dof in dofs]
-        new_size = int(len(self.basis.vectors)/dims[matches[0]])
+        new_size = int(len(self.basis.vectors)/dims[index_of_dof])
         tensor = np.asarray(self.density_matrix).reshape(dims + dims)
-        return np.trace(tensor, axis1=matches[0], axis2=matches[0] + len(dims), dtype='complex').reshape(new_size, new_size)
+        return np.trace(tensor, axis1=index_of_dof, axis2=index_of_dof + len(dims), dtype='complex').reshape(new_size, new_size)
 
     def project_to_qubit_subspace(self, non_qubit_levels: list[AtomicInternalEnergyLevel]):
         """ Projects the state onto the qubit subspace """
