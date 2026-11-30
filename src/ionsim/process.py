@@ -116,9 +116,8 @@ class Gate(Process):
         """ Build a gate by solving the Schrodinger equation for a complete set of initial states.
 
             - optional argument to trace out DOF or project out states. 
-            - for tracing out, give either initial wavefunctions or initial density matrices of the DOFs to trace out. A density matrix
-                is replaced by the ensemble of its eigenvectors, weighted by its eigenvalues, so the Schrodinger equation still suffices.
-                The density matrices are keyword-only, so that the positions of the other arguments are as before.
+            - for tracing out, give either initial wavefunctions or (keyword-only) initial density matrices of the DOFs to trace out. 
+                A density matrix is replaced by the ensemble of its eigenvectors, weighted by its eigenvalues.
             - for projection info, specify a dictionary with keys 'basis' : StandardBasis & 'states to project' : list[EnergyEigenstate]
             - The gate is built in the reduced or projected basis. 
             - For a gate on a reduced Hilbert space, we use the convention that first DOFS (e.g. motional) are traced out and then 
@@ -141,7 +140,7 @@ class Gate(Process):
 
         def final_wavefunctions(initial_wavefunctions_by_dof=None):
             """ The final wavefunctions of the basis states, or of the reduced basis states tensored with the initial wavefunctions of
-                the traced-out DoFs: the columns of the (possibly projected) unitary U, or of the map V = U(. x psi). """
+                the traced-out DoFs: the columns of the (possibly projected) unitary U, or of the map V = U(. tensor psi). """
             # When tracing out DoFs, the gate acts on the reduced basis.
             initial_vectors = basis.vectors if dofs_to_trace_out is None else reduced_basis.vectors
             wavefunctions = []
@@ -181,6 +180,7 @@ class Gate(Process):
         #     results = executor.map(propagate, reduced_basis.vectors)
         # final_states = list(results)
         if dofs_to_trace_out is None:
+            # Directly compute the superoperator conj(U) \otimes U
             unitary = final_wavefunctions()
             return cls(reduced_basis, reduced_basis.compute_superoperator_from_unitary_operator(unitary), unitary=unitary)
 
