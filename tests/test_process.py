@@ -20,6 +20,7 @@ from ionsim.noise import Noise
 from ionsim.operators import EnergyShiftOperator, CouplingOperator, GeneralOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
+from ionsim.ionsim_error import IonSimError
 from ionsim.state import State 
 from ionsim.testing import assert_array_close
 
@@ -64,6 +65,11 @@ class TestProcess(unittest.TestCase):
         # Check R gate unitary matrix form  
         X_pi16_ref = Unitary.R(0., theta) 
         assert_array_close(X_pi16_ref, X_pi16_gate.unitary, rtol=1e-6, atol=1e-6) # we expect agreement up to numerical timestep error and precision  
+
+        # A drive phase of pi/2 gives a rotation about Y, whose matrix is not symmetric, so the process matrix also checks the ordering of U.
+        operator_y = CouplingOperator.from_matrix(basis, static_operator * np.exp(1j*np.pi/2), omega)
+        Y_pi16_gate = Gate.from_hamiltonian(basis, Hamiltonian(basis, [operator_y], interaction_frame_energies, sparse=False), duration)
+        assert_array_close(Gate.from_unitary(basis, Unitary.R(np.pi/2, theta), [self.spin_a]).process_matrix, Y_pi16_gate.process_matrix, rtol=1e-6, atol=1e-6)
 
 
     def test_noisy_phi_gate_process_fidelity(self):
@@ -215,10 +221,14 @@ class TestGateFromLindbladian(unittest.TestCase):
             AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
             for _ in range(2)
         ]
+        self.mode = MotionalMode.from_frequency(frequency=2*np.pi * 3e6, fock_dimension=4)
         self.coupling_rate, self.decay_rate, self.duration = 2*np.pi * 20e3, 5e3, 30e-6
+        # Mixed motional state with complex coherences, so a transposed or conjugated insertion is detected.
+        psi = np.array([1., 1j, 0., 0.])/np.sqrt(2)
+        self.rho_motion = 0.5 * np.diag([0.6, 0.3, 0.1, 0.]) + 0.5 * np.outer(psi, psi.conj())
 
     def test_matrix_exponential_paths_match_master_equation(self):
-        """ Both matrix-exponential paths agree with the master-equation path, and solve no master equation. """
+        """Test both matrix-exponential paths agree with the master-equation path."""
         mode = MotionalMode.from_frequency(frequency=2*np.pi * 3e6, fock_dimension=2)  # small, since all 16 columns are solved
         basis = StandardBasis([self.spins[0], mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], mode, self.coupling_rate, self.decay_rate)
@@ -229,6 +239,49 @@ class TestGateFromLindbladian(unittest.TestCase):
                     fast_gate = Gate.from_lindbladian(basis, lindbladian, self.duration, **{option: True})
                 solve.assert_not_called()
                 assert_array_close(fast_gate.process_matrix, gate.process_matrix, rtol=0, atol=1e-6)
+
+    def test_from_hamiltonian_density_matrix_is_mixture_of_its_eigenvectors(self):
+        """Test that a traced-out density matrix sum_k p_k |u_k><u_k| gives sum_k p_k G(u_k), where G(u) is the gate for the initial
+            wavefunction u: a non-diagonal rho with distinct weights (including zero)."""
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        vectors, _ = np.linalg.qr(np.arange(16).reshape(4, 4) + 1j * np.eye(4))  # orthonormal columns, not Fock states
+        weights = [0.5, 0.3, 0.2, 0.]
+        rho = sum(p * np.outer(u, u.conj()) for p, u in zip(weights, vectors.T))
+        expected = sum(p * Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], [u]).process_matrix
+                       for p, u in zip(weights, vectors.T) if p > 0)
+        gate = Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], initial_density_matrices_for_dofs_to_trace_out=[rho])
+        assert_array_close(gate.process_matrix, expected, rtol=0, atol=1e-6)
+
+    def test_from_hamiltonian_positional_arguments_as_on_main(self):
+        """Test that the density matrices are keyword-only, so a call that passes reduced_basis and the later arguments by position, 
+            as on main, still works."""
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        psi_motion = np.eye(4)[1]
+        expected = Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], [psi_motion], ode_solver='solve_ivp')
+        gate = Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], [psi_motion], None, None, None, 'solve_ivp')
+        np.testing.assert_array_equal(gate.process_matrix, expected.process_matrix)  # odeintz would differ in the last digits
+        with self.assertRaises(TypeError):  # the density matrices cannot be passed by position
+            Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], None, None, None, None, 'solve_ivp', [self.rho_motion])
+
+    def test_tracing_out_errors(self):
+        """Test that each inconsistent tracing-out input raises its own error."""
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        non_hermitian = self.rho_motion + 0.1 * np.triu(np.ones((4, 4)), 1)  # eigh would read only its lower triangle
+        for message, dofs, density_matrices in [
+                ('must be given', [self.mode], None),
+                ('Received 2 initial states for 1', [self.mode], [self.rho_motion, self.rho_motion]),
+                ('is not in the basis', [self.spins[1]], [np.eye(2)/2]),
+                ('more than once', [self.mode, self.mode], [self.rho_motion, self.rho_motion]),
+                ('has shape', [self.mode], [self.rho_motion[:2, :2]]),
+                ('is not Hermitian', [self.mode], [non_hermitian])]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(IonSimError, message):
+                    Gate.from_hamiltonian(basis, hamiltonian, self.duration, dofs, initial_density_matrices_for_dofs_to_trace_out=density_matrices)
+        with self.assertRaisesRegex(IonSimError, 'not both'):
+            Gate.from_hamiltonian(basis, hamiltonian, self.duration, [self.mode], [np.eye(4)[1]], initial_density_matrices_for_dofs_to_trace_out=[self.rho_motion])
 
 
 if __name__ == '__main__':
