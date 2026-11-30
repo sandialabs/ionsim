@@ -8,6 +8,7 @@
 #***************************************************************************************************
 import unittest
 import warnings
+import dataclasses
 
 import numpy as np
 import sympy
@@ -15,10 +16,12 @@ from sympy.physics.wigner import wigner_3j, wigner_6j
 import scipy.constants as const
 
 from ionsim.degree_of_freedom import AtomicStructure
+from ionsim.basis import StandardBasis 
 from ionsim.atomic_internal_energy_level import (
-    compute_dipole_amplitude, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
+    compute_dipole_amplitude, reduced_dipole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
     J1L2HyperfineLevel,
 )
+from ionsim.lindbladian import DissipatorSpontaneousEmission 
 from ionsim.ionsim_error import IonSimError
 
 
@@ -210,6 +213,42 @@ class TestDipoleAmplitude(unittest.TestCase):
                                 i=self.I, mi=0.5, ml=0, ms=0.5)
         with self.assertRaises(IonSimError):
             compute_dipole_amplitude(pb, self._hf(1.5, 3, 3, 'P3/2', 1), 1)
+
+class TestDecayChannels(unittest.TestCase):
+
+    def test_coherent_channels_reproduce_decay_rates(self):
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'P3/2'])
+        basis = StandardBasis([atom])
+        ground = [l for l in atom.energy_levels if l.term_symbol == 'S1/2']
+        excited = [l for l in atom.energy_levels if l.term_symbol != 'S1/2']
+        def total(dissipator):
+            return sum(op.static_matrix.toarray().conj().T @ op.static_matrix.toarray() for op in dissipator.operators)
+        secular = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited)
+        coherent = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited, coherent_channels=True)
+        self.assertEqual(len(coherent.operators), 3)  # q = -1, 0, +1 into S1/2
+        np.testing.assert_allclose(np.diag(total(coherent)), np.diag(total(secular)), rtol=1e-12)
+        # complete ground manifold: the channels are orthogonal on the excited states
+        T = total(coherent)
+        np.testing.assert_allclose(T - np.diag(np.diag(T)), 0., atol=1e-9 * np.max(np.abs(T)))
+
+    def test_derived_reduced_dipole_elements(self):
+        """ Without tabulated values, <S1/2||er||P_J> follows from lifetime and branching ratio (Steck Eq. 38); E2 decays
+            are not derived, and tabulated values take precedence. """
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'D3/2'])
+        manifold = {}
+        for level in atom.energy_levels:
+            manifold.setdefault(level.term_symbol, level)
+        for lower in ('S1/2', 'D3/2'):
+            g, e = manifold[lower], manifold['P1/2']
+            reduced = reduced_dipole_matrix_element(g, e) * const.e * const.value('Bohr radius')
+            omega_0 = e.fine_energy - g.fine_energy
+            rate = omega_0**3 / (3. * np.pi * const.epsilon_0 * const.hbar * const.c**3) * (2. * g.j + 1.) / (2. * e.j + 1.) * reduced**2
+            self.assertAlmostEqual(rate * e.lifetime / e.branching_ratios[lower], 1., places=10)
+            self.assertGreater(reduced, 0.)
+        self.assertIsNone(reduced_dipole_matrix_element(manifold['S1/2'], manifold['D3/2']))
+        tabulated = dataclasses.replace(manifold['P1/2'], reduced_dipole_matrix_elements={'S1/2': 1.234})
+        self.assertEqual(reduced_dipole_matrix_element(manifold['S1/2'], tabulated), 1.234)
+
 
 
 if __name__ == '__main__':

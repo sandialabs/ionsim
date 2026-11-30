@@ -494,7 +494,7 @@ def reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excit
 
         A tabulated value (reduced_dipole_matrix_elements of the excited level, keyed by the ground term symbol) is used
         when present. Otherwise the element is derived from the excited level's lifetime and branching ratio by inverting
-        the relation above (see derived_reduced_dipole_matrix_element), and None is returned only if that is not possible.
+        the relation above (see derived_reduced_dipole_matrix_element), or None if that is not possible.
     """
     elements = excited_level.reduced_dipole_matrix_elements
     if elements and ground_level.term_symbol in elements:
