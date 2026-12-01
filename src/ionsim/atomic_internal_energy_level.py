@@ -563,9 +563,9 @@ def reduced_multipole_matrix_element(ground_level: AtomicInternalEnergyLevel, ex
         Note: tables in the Edmonds convention (line strength S = |<J||T^(k)||J'>|^2, used e.g. for most E2 data) are
         larger by sqrt(2J + 1), J the lower level; divide by it before entering them in a config file.
 
-        A tabulated value (the config key above, on the excited level, keyed by the ground term symbol) is used when
-        present. Otherwise the element is derived from the excited level's lifetime and branching ratio by inverting the
-        relation above (see derived_reduced_multipole_matrix_element), or None if that is not possible.
+        A tabulated value (the config key above, on the excited level, keyed by the ground term symbol) is used when present. 
+        Otherwise the element is derived from the excited level's lifetime and branching ratio by inverting the
+        relation above (in derived_reduced_multipole_matrix_element()), or None if that is not possible.
     """
     _MULTIPOLE_NAMES = {1: 'dipole', 2: 'quadrupole'}
     _REDUCED_ELEMENT_ATTRIBUTES = {1: 'reduced_dipole_matrix_elements', 2: 'reduced_quadrupole_matrix_elements'}
@@ -617,6 +617,7 @@ def derived_reduced_multipole_matrix_element(ground_level: AtomicInternalEnergyL
               derived for different fine-structure manifolds keep the same relative signs as the orbital-units (6j)
               amplitudes. The sign is +1 when that factor is unavailable (non-LS levels) or vanishes (e.g. spin-forbidden
               lines in pure LS).
+            - see reference https://arxiv.org/pdf/quant-ph/9702053 for k = 2 in eq. 5.10, https://steck.us/alkalidata/rubidium87numbers.1.6.pdf for k = 1 (eq. 38) 
     """
     # Tabulated reduced elements per multipole order (config key of the excited level) and the decay-rate denominators N_k
     # in Gamma * branching_ratio = omega_0^(2k+1) / (N_k eps0 hbar c^(2k+1)) (2J + 1)/(2J' + 1) |<J||T^(k)||J'>|^2.
@@ -696,6 +697,7 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
             This follows from the multipolar (PZW) Hamiltonian H_E2 = -(e/2) sum_ij x_i x_j d_i E_j
             = -(1/6) sum_ij Q_ij d_i E_j, with Q_ij = e(3 x_i x_j - r^2 delta_ij); the same Hamiltonian reproduces the
             standard spontaneous E2 rate A = omega^5 |<J||Q||J'>|^2 / (60 pi eps0 hbar c^5 (2J'+1)) (Q = e r^2 C^(2), Edmonds).
+            - see https://arxiv.org/pdf/quant-ph/9702053 eq. 4.2, 4.8 
 
         polarization_components maps q to the polarization's rank-k spherical component: eps_q for E1
         (Polarization.dipole_components), C_q for E2 (Polarization.quadrupole_components), with q = m_e - m_g.
@@ -705,7 +707,7 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
         E2 uses the field gradient of a plane wave, E0 eps exp(i k n.r): the coupling is (i k E0 / 2) sum_ij eps_i n_j x_i x_j,
         and sum_ij eps_i n_j x_i x_j = sqrt(2/3) r^2 sum_q C_q C^(2)_q, so E2 carries an extra factor (i k a0 / 2) sqrt(2/3)
         relative to E1. The factor i (from the gradient) is the phase of the E2 element relative to the E1 convention
-        above. wavenumber (rad/m) is required for E2.
+        above. wavenumber (rad/m) is required for E2. The sqrt(2/3) comes from IonSim's normalization for the rank-2 basis.
     """  
     if ground_level not in atomic_levels:
         raise ValueError(f"Ground level {ground_level.name} not found in the atomic structure {atomic_levels}.")
