@@ -57,6 +57,16 @@ class AtomicInternalEnergyLevel(EnergyLevel):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
 
     @property
+    def parity(self) -> int | None:
+        """Parity (+1 or -1) of the level, or None if it is not known (e.g. j1l2-coupled levels).
+
+            LS-coupled level classes return (-1)^L. That equals the configuration parity (-1)^(sum of electron l) for one
+            valence electron and for configurations such as sp and sd, which covers the current species configs. It is not
+            general (e.g. p^2 3P has L = 1 but even parity); DissipatorSpontaneousEmission accepts multipole_orders for such levels.
+        """
+        return None
+
+    @property
     def hyperfine_energy_shift(self):
         """The energy shift of the level from the hyperfine interaction."""
         return self.hyperfine_A/2 * (
@@ -116,6 +126,11 @@ class LSFineLevel(AtomicInternalEnergyLevel):
         return 'ls'
 
     @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level."""
+        return (-1)**int(round(self.l))
+
+    @property
     def name(self):
         """A unique name for the fine-structure level."""
         return ','.join([self.term_symbol, str(Fraction(self.mj))])
@@ -141,6 +156,11 @@ class LSHyperfineLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return 'ls'
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -169,6 +189,11 @@ class LSBackGoudsmitLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return 'ls' 
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -213,6 +238,11 @@ class LSPaschenBackLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return None 
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -406,6 +436,34 @@ def _orbital_reduction_factor(ground_level: AtomicInternalEnergyLevel, excited_l
     return (-1)**(jp + l + k + s) * sympy.sqrt((2*jp + 1) * (2*l + 1)) * wigner_6j(l, lp, k, jp, j, s)
 
 
+def electric_multipole_order(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> int | None:
+    """Electric multipole order of a transition from parity: 1 (E1) if the parity changes, 2 (E2) if not, None if either
+    level's parity is unknown (callers decide how to treat that case)."""
+    ground_parity, excited_parity = ground_level.parity, excited_level.parity
+    if ground_parity is None or excited_parity is None:
+        return None
+    return 1 if ground_parity != excited_parity else 2
+
+
+def _orbital_reduction_sign(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, k: int) -> float:
+    """Sign of the LS orbital reduction factor <J||T^(k)||J'>/<L||T^(k)||L'>; +1 for non-LS levels or a vanishing factor."""
+    if ground_level.parity is None or excited_level.parity is None:
+        return 1.
+    factor = float(_orbital_reduction_factor(ground_level, excited_level, k))
+    return float(np.sign(factor)) if factor != 0. else 1.
+
+
+def reduced_matrix_element_sign(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, k: int) -> float:
+    """Sign of <J_ground||T^(k)||J_excited>: for E1, that of the tabulated or derived reduced dipole element
+    (reduced_dipole_matrix_element); otherwise, or if no element is available, that of the LS orbital reduction factor;
+    +1 if neither is available. Errors in the tabulated data (e.g. an element stored on the lower manifold) propagate."""
+    if k == 1:
+        element = reduced_dipole_matrix_element(ground_level, excited_level)
+        if element is not None and element != 0.:
+            return float(np.sign(element))
+    return _orbital_reduction_sign(ground_level, excited_level, k)
+
+
 def compute_multipole_amplitude(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel,
                                 multipole_order: int, q: int, include_J_J_prime_matrix_element: bool = False) -> float:
     """ Absorption amplitude <excited| T^(k)_q |ground> of an electric multipole of rank k = multipole_order, up to a
@@ -537,9 +595,8 @@ def derived_reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLeve
     if branching_ratio <= 0.:
         return None
 
-    has_l = hasattr(ground_level, 'l') and hasattr(excited_level, 'l')
-    if has_l and (int(round(ground_level.l)) - int(round(excited_level.l))) % 2 == 0:
-        return None  # parity-conserving: not an E1 decay
+    if electric_multipole_order(ground_level, excited_level) == 2:
+        return None  # parity-conserving: not an E1 decay (unknown parity is assumed E1)
 
     omega_0 = excited_level.fine_energy - ground_level.fine_energy
     if omega_0 <= 0.:
@@ -549,12 +606,7 @@ def derived_reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLeve
                            * (2. * jp + 1.) / (omega_0**3 * (2. * j + 1.)))
     magnitude = magnitude_SI / (const.e * const.value('Bohr radius'))
 
-    sign = 1.
-    if has_l:
-        orbital_factor = float(_orbital_reduction_factor(ground_level, excited_level, 1))
-        if abs(orbital_factor) > 0.:
-            sign = np.sign(orbital_factor)
-    return float(sign * magnitude)
+    return float(_orbital_reduction_sign(ground_level, excited_level, 1) * magnitude)
 
 
 def compute_rabi_frequency_between_atomic_levels(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel,

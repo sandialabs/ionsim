@@ -19,7 +19,7 @@ from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis 
 from ionsim.atomic_internal_energy_level import (
     compute_dipole_amplitude, reduced_dipole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
-    J1L2HyperfineLevel,
+    J1L2HyperfineLevel, electric_multipole_order, reduced_matrix_element_sign,
 )
 from ionsim.lindbladian import DissipatorSpontaneousEmission 
 from ionsim.ionsim_error import IonSimError
@@ -249,6 +249,41 @@ class TestDecayChannels(unittest.TestCase):
         tabulated = dataclasses.replace(manifold['P1/2'], reduced_dipole_matrix_elements={'S1/2': 1.234})
         self.assertEqual(reduced_dipole_matrix_element(manifold['S1/2'], tabulated), 1.234)
 
+
+
+class TestParityAndMultipoleOrder(unittest.TestCase):
+
+    def setUp(self):
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'D3/2', '[3/2]1/2'])
+        self.levels = {}
+        for level in atom.energy_levels:
+            self.levels.setdefault(level.term_symbol, level)
+
+    def test_parity_of_each_level_class(self):
+        """ Every LS-coupled class reports (-1)^L; j1l2-coupled levels have no parity. """
+        common = dict(n=5, fine_energy=0., hyperfine_A=0., s=0.5)
+        for l, term_symbol, parity in ((0, 'S1/2', 1), (1, 'P1/2', -1)):
+            levels = [LSFineLevel(j=0.5, term_symbol=term_symbol, l=l, mj=0.5, **common),
+                      LSHyperfineLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, f=1, mf=0, **common),
+                      LSBackGoudsmitLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, mj=0.5, mi=0.5, **common),
+                      LSPaschenBackLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, mi=0.5, ml=0, ms=0.5, **common)]
+            for level in levels:
+                with self.subTest(cls=type(level).__name__, l=l):
+                    self.assertEqual(level.parity, parity)
+        self.assertIsNone(self.levels['[3/2]1/2'].parity)
+
+    def test_parity_and_multipole_order(self):
+        S, P, D, j1l2 = (self.levels[t] for t in ('S1/2', 'P1/2', 'D3/2', '[3/2]1/2'))
+        self.assertEqual([S.parity, P.parity, D.parity, j1l2.parity], [1, -1, 1, None])
+        self.assertEqual(electric_multipole_order(S, P), 1)
+        self.assertEqual(electric_multipole_order(S, D), 2)
+        self.assertIsNone(electric_multipole_order(D, j1l2))
+
+    def test_sign_propagates_misplaced_reduced_element(self):
+        """ A reduced element stored on the lower manifold is a config error; the sign lookup reports it. """
+        S = dataclasses.replace(self.levels['S1/2'], reduced_dipole_matrix_elements={'P1/2': 1.})
+        with self.assertRaises(IonSimError):
+            reduced_matrix_element_sign(S, self.levels['P1/2'], 1)
 
 
 if __name__ == '__main__':

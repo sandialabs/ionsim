@@ -22,7 +22,7 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.multi_operator import MultiOperator, to_MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.atomic_internal_energy_level import AtomicInternalEnergyLevel, SinkLevel
-from ionsim.atomic_internal_energy_level import compute_multipole_amplitude, reduced_dipole_matrix_element, _orbital_reduction_factor
+from ionsim.atomic_internal_energy_level import compute_multipole_amplitude, electric_multipole_order, reduced_matrix_element_sign
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 
@@ -292,7 +292,7 @@ class DissipatorSpontaneousEmission(Dissipator):
         for g_level in ground_levels:
             k = _decay_multipole_order(e_level, g_level, multipole_orders)
             orders[g_level.term_symbol] = k
-            sign = _reduced_element_sign(g_level, e_level, k)
+            sign = reduced_matrix_element_sign(g_level, e_level, k)
             for q in range(-k, k + 1):
                 amplitude = compute_multipole_amplitude(g_level, e_level, k, q)
                 if abs(amplitude) > NUMERICAL_EQUIVALENCE_THRESHOLD:
@@ -332,39 +332,11 @@ class DissipatorSpontaneousEmission(Dissipator):
                               f"{sorted(e_level.branching_ratios) if e_level.branching_ratios else None}.")
         return rates
 
-# TODO: Should these methods be in AMO level class? 
-def _reduced_element_sign(g_level: AtomicInternalEnergyLevel, e_level: AtomicInternalEnergyLevel, k: int) -> float:
-    """ Sign of <J_g||T^(k)||J_e>: that of the tabulated or derived reduced dipole element for E1, otherwise of the LS
-        orbital reduction factor; +1 if neither is available or the factor vanishes. """
-    if k == 1:
-        try:
-            element = reduced_dipole_matrix_element(g_level, e_level)
-        except IonSimError:
-            element = None
-        if element is not None and element != 0.:
-            return float(np.sign(element))
-    if hasattr(g_level, 'l') and hasattr(e_level, 'l'):
-        factor = float(_orbital_reduction_factor(g_level, e_level, k))
-        if factor != 0.:
-            return float(np.sign(factor))
-    return 1.
-
-def _parity_of_ls_coupled_level(level: AtomicInternalEnergyLevel) -> int | None:
-    """ Parity (+1 or -1) of an LS-coupled level, taken as (-1)^L; None if the level has no L (e.g. j1l2 coupling).
-
-        (-1)^L equals the configuration parity (-1)^(sum of electron l) for one valence electron and for configurations
-        such as sp and sd, which covers the current species configs. It is not general (e.g. p^2 3P has L = 1 but even
-        parity); use multipole_orders for such levels.
-    """
-    l = getattr(level, 'l', None)
-    return None if l is None else (-1)**int(round(l))
-
-
 def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicInternalEnergyLevel, multipole_orders: dict[tuple[str, str], int] | None) -> int:
     """ Electric multipole order of the decay e_level -> g_level: 1 (E1) or 2 (E2).
 
         An entry (excited term symbol, ground term symbol) in multipole_orders takes precedence. Otherwise the order follows
-            parity: E1 if it changes, E2 if not. If either parity is unknown, E1 is assumed.
+            parity: E1 if it changes, E2 if not. If either parity is unknown (e.g. j1l2-coupled levels), E1 is assumed.
     """
     if multipole_orders is not None:
         if not isinstance(multipole_orders, dict):
@@ -376,10 +348,8 @@ def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicIn
                 raise IonSimError(f"multipole_orders values must be 1 (E1) or 2 (E2), got {k} for "
                                   f"({e_level.term_symbol!r}, {g_level.term_symbol!r}).")
             return k
-    e_parity, g_parity = _parity_of_ls_coupled_level(e_level), _parity_of_ls_coupled_level(g_level)
-    if e_parity is None or g_parity is None or e_parity != g_parity:
-        return 1
-    return 2
+    k = electric_multipole_order(g_level, e_level)
+    return 1 if k is None else k
 
 
 @dataclass(frozen=True, eq=False)
