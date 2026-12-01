@@ -634,17 +634,21 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
             - if reduced dipole matrix element is unavailable, the rabi frequency is in units of the orbital reduced matrix element <L||r||L'> / a0, 
                 i.e. it assumes <L||r||L'> = 1 a0.
 
-        E2: in units of <L||r^2 C^(2)||L'> / a0^2. The absolute E2 prefactor (factor 2 below) 
-            depends on the quadrupole-operator convention; relative E2 couplings (angular factors, polarization and k dependence) are unaffected.
+        E2: Omega = e E0 k <e| (eps.r)(n.r) |g> / (2 hbar) (times i, see below), in units of the orbital reduced
+            element <L||r^2 C^(2)||L'> / a0^2 (Steck convention, lower level first; for S <-> D this equals the radial
+            integral <r^2>/a0^2). This follows from the multipolar (PZW) Hamiltonian H_E2 = -(e/2) sum_ij x_i x_j d_i E_j
+            = -(1/6) sum_ij Q_ij d_i E_j, with Q_ij = e(3 x_i x_j - r^2 delta_ij); the same Hamiltonian reproduces the
+            standard spontaneous E2 rate A = omega^5 |<J||Q||J'>|^2 / (60 pi eps0 hbar c^5 (2J'+1)) (Q = e r^2 C^(2), Edmonds).
 
         polarization_components maps q to the polarization's rank-k spherical component: eps_q for E1
         (Polarization.dipole_components), C_q for E2 (Polarization.quadrupole_components), with q = m_e - m_g.
             The absorption matrix element is <e| T^(k) . eps |g> = sum_q c_q <e| T^(k)_q |g>, with <e| T^(k)_q |g> from
             compute_multipole_amplitude (same q convention).
 
-        E2 uses the field gradient of a plane wave, E0 eps exp(i k n.r): the coupling is i k E0 sum_ij eps_i n_j x_i x_j,
-        and sum_ij eps_i n_j x_i x_j = sqrt(2/3) r^2 sum_q C_q C^(2)_q, so E2 carries an extra factor i k a0 sqrt(2/3)
-        relative to E1. wavenumber (rad/m) is required for E2.
+        E2 uses the field gradient of a plane wave, E0 eps exp(i k n.r): the coupling is (i k E0 / 2) sum_ij eps_i n_j x_i x_j,
+        and sum_ij eps_i n_j x_i x_j = sqrt(2/3) r^2 sum_q C_q C^(2)_q, so E2 carries an extra factor (i k a0 / 2) sqrt(2/3)
+        relative to E1. The factor i (from the gradient) is the phase of the E2 element relative to the E1 convention
+        above. wavenumber (rad/m) is required for E2.
     """  
     if ground_level not in atomic_levels:
         raise ValueError(f"Ground level {ground_level.name} not found in the atomic structure {atomic_levels}.")
@@ -678,6 +682,7 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
     if multipole_order == 2:
         if wavenumber is None:
             raise IonSimError("E2 coupling amplitudes need the laser wavenumber (rad/m).")
-        # E2 keeps its previous absolute normalization (the factor 2) until it is benchmarked; see the docstring.
-        coupling *= 2. * 1j * wavenumber * const.value('Bohr radius') * np.sqrt(2. / 3.)
+        # The 1/2 is the 1/2 of H_E2 = -(e/2) x_i x_j d_i E_j (see the docstring); benchmarked against a direct
+        # spherical-harmonic calculation and, through the golden rule, the standard E2 decay rate.
+        coupling *= 0.5 * 1j * wavenumber * const.value('Bohr radius') * np.sqrt(2. / 3.)
     return coupling

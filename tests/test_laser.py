@@ -699,17 +699,22 @@ class TestPhysicalDipoleCouplings(unittest.TestCase):
                 rabi = abs(laser.rabi_frequency(g, e, 1, Z)) / TPI / 1e6
                 self.assertAlmostEqual(rabi / reference, 1., delta=tolerance)
 
-    def test_e2_normalization_unchanged(self):
-        """E2 keeps its previous absolute normalization: 2 x angular x (e a0/hbar) x i k a0 sqrt(2/3), in orbital units."""
-        #this normalization has not yet been verified against a reference
-        _, g, e = Ca_s_to_d()
-        components = Polarization(Z).quadrupole_components(X, Z)
+    def test_e2_absolute_normalization(self):
+        """E2 Omega/E0 = (e k / 2 hbar) <e|(eps.r)(n.r)|g>, from H_E2 = -(e/2) x_i x_j d_i E_j. For eps perpendicular to n
+        and an S state with <L||r^2 C^(2)||L'> = 1 a0^2 (= <r^2>), sum_m |<D m|(eps.r)(n.r)|S>|^2 = a0^4 <(eps.rhat)^2 (n.rhat)^2>
+        = a0^4 / 15, independent of geometry; the spin is a spectator, so the sum runs over D3/2 and D5/2."""
+        atom = AtomicStructure.from_species(species='40Ca+', term_symbols=['S1/2', 'D3/2', 'D5/2'])
+        levels = atom.energy_levels
+        g = next(level for level in levels if level.term_symbol == 'S1/2' and level.mj == 0.5)
         k = 2. * np.pi / 729e-9
-        angular = sum(components[q] * compute_multipole_amplitude(g, e, 2, q, include_J_J_prime_matrix_element=True)
-                      for q in range(-2, 3))
-        previous = 2. * angular * self.E_A0_OVER_HBAR * 1j * k * const.value('Bohr radius') * np.sqrt(2. / 3.)
-        coupling = compute_coupling_amplitude_between_atomic_levels(g, e, components, [g, e], 2, wavenumber=k)
-        self.assertAlmostEqual(abs(coupling / previous - 1.), 0., places=12)
+        reference = (const.e * k * const.value('Bohr radius')**2 / (2. * const.hbar))**2 / 15.
+        n_hat = np.array([1., 2., 2.]) / 3.
+        for name, eps in (('linear', np.array([2., -2., 1.]) / 3.), ('elliptical', np.array([2. + 1j, -2. + 0.5j, 1. - 1j]))):
+            with self.subTest(polarization=name):
+                components = Polarization(eps).quadrupole_components(n_hat, Z)
+                couplings = [compute_coupling_amplitude_between_atomic_levels(g, e, components, levels, 2, wavenumber=k)
+                             for e in levels if e.term_symbol != 'S1/2']
+                self.assertAlmostEqual(sum(abs(c)**2 for c in couplings) / reference, 1., places=10)
 
 
 if __name__ == '__main__':
