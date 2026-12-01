@@ -360,12 +360,11 @@ def _parity_of_ls_coupled_level(level: AtomicInternalEnergyLevel) -> int | None:
     return None if l is None else (-1)**int(round(l))
 
 
-def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicInternalEnergyLevel,
-                           multipole_orders: dict[tuple[str, str], int] | None) -> int:
+def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicInternalEnergyLevel, multipole_orders: dict[tuple[str, str], int] | None) -> int:
     """ Electric multipole order of the decay e_level -> g_level: 1 (E1) or 2 (E2).
 
         An entry (excited term symbol, ground term symbol) in multipole_orders takes precedence. Otherwise the order follows
-        parity: E1 if it changes, E2 if not. If either parity is unknown, E1 is assumed.
+            parity: E1 if it changes, E2 if not. If either parity is unknown, E1 is assumed.
     """
     if multipole_orders is not None:
         if not isinstance(multipole_orders, dict):
