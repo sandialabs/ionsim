@@ -138,7 +138,7 @@ class Gate(Process):
                     ensembles.append([(weight, vector) for weight, vector in zip(weights, vectors.T) if abs(weight) > NUMERICAL_EQUIVALENCE_THRESHOLD])
         projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices = _determine_projection_components(reduced_basis, states_to_project, levels_to_project, basis, dofs_to_trace_out)
 
-        def final_wavefunctions(initial_wavefunctions_by_dof=None):
+        def final_wavefunctions(initial_wavefunctions_by_dof: dict[DegreeOfFreedom, Vector] | None=None):
             """ The final wavefunctions of the basis states, or of the reduced basis states tensored with the initial wavefunctions of
                 the traced-out DoFs: the columns of the (possibly projected) unitary U, or of the map V = U(. tensor psi). """
             # When tracing out DoFs, the gate acts on the reduced basis.
@@ -463,11 +463,17 @@ def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[Degre
         raise IonSimError('Initial states must be given for the degrees of freedom to trace out.')
     if len(dofs_to_trace_out) != len(initial_states):
         raise IonSimError(f'Received {len(initial_states)} initial states for {len(dofs_to_trace_out)} degrees of freedom to trace out.')
-    for i, (dof, initial_state) in enumerate(zip(dofs_to_trace_out, initial_states)):
-        if not any(dof is basis_dof for basis_dof in basis.degrees_of_freedom):
+
+    basis_dofs = set(basis.degrees_of_freedom)
+    seen = set()
+    for dof in dofs_to_trace_out:
+        if dof not in basis_dofs:
             raise IonSimError(f'Degree of freedom to trace out {dof} is not in the basis.')
-        if any(dof is other for other in dofs_to_trace_out[:i]):
+        if dof in seen:
             raise IonSimError(f'Degree of freedom to trace out {dof} was specified more than once.')
+        seen.add(dof)
+
+    for dof, initial_state in zip(dofs_to_trace_out, initial_states):
         if np.ndim(initial_state) == 2 and not np.allclose(initial_state, np.conj(initial_state).T, rtol=0, atol=NUMERICAL_EQUIVALENCE_THRESHOLD):
             raise IonSimError(f'Initial density matrix of the degree of freedom to trace out {dof} is not Hermitian.')
 
