@@ -456,7 +456,7 @@ def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_
         reduced_basis = full_basis.build_subspace_basis_from_states_to_project(states_to_project)
     return (reduced_basis, states_to_project)
 
-def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list | None):
+def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list):
     """ Raise an error unless one initial state is given for each DoF to trace out, each of these DoFs is in the basis once, and
         each initial density matrix is Hermitian. """
     if not initial_states:
