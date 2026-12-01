@@ -459,7 +459,7 @@ def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_
 def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list | None):
     """ Raise an error unless one initial state is given for each DoF to trace out, each of these DoFs is in the basis once, and
         each initial density matrix is Hermitian. """
-    if initial_states is None:
+    if not initial_states:
         raise IonSimError('Initial states must be given for the degrees of freedom to trace out.')
     if len(dofs_to_trace_out) != len(initial_states):
         raise IonSimError(f'Received {len(initial_states)} initial states for {len(dofs_to_trace_out)} degrees of freedom to trace out.')
