@@ -18,7 +18,7 @@ import scipy.constants as const
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis 
 from ionsim.atomic_internal_energy_level import (
-    compute_dipole_amplitude, reduced_dipole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
+    compute_dipole_amplitude, reduced_dipole_matrix_element, reduced_quadrupole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
     J1L2HyperfineLevel, electric_multipole_order, reduced_matrix_element_sign,
 )
 from ionsim.lindbladian import DissipatorSpontaneousEmission 
@@ -248,6 +248,30 @@ class TestDecayChannels(unittest.TestCase):
         self.assertIsNone(reduced_dipole_matrix_element(manifold['S1/2'], manifold['D3/2']))
         tabulated = dataclasses.replace(manifold['P1/2'], reduced_dipole_matrix_elements={'S1/2': 1.234})
         self.assertEqual(reduced_dipole_matrix_element(manifold['S1/2'], tabulated), 1.234)
+
+    def test_derived_reduced_quadrupole_elements(self):
+        """ Without tabulated values, <S1/2||e r^2 C^(2)||D_J> (Steck convention) follows from the D lifetime:
+            Gamma = omega^5 / (60 pi eps0 hbar c^5) (2J + 1)/(2J' + 1) |<J||Q||J'>|^2. E1 pairs and fine-structure pairs of one term are not derived as E2,
+            tabulated values take precedence, and a value stored on the lower manifold is an error. """
+        atom = AtomicStructure.from_species(species='40Ca+', term_symbols=['S1/2', 'D3/2', 'D5/2'])
+        manifold = {}
+        for level in atom.energy_levels:
+            manifold.setdefault(level.term_symbol, level)
+        g = manifold['S1/2']
+        for upper in ('D3/2', 'D5/2'):
+            e = manifold[upper]
+            reduced = reduced_quadrupole_matrix_element(g, e) * const.e * const.value('Bohr radius')**2
+            omega_0 = e.fine_energy - g.fine_energy
+            rate = omega_0**5 / (60. * np.pi * const.epsilon_0 * const.hbar * const.c**5) * (2. * g.j + 1.) / (2. * e.j + 1.) * reduced**2
+            self.assertAlmostEqual(rate * e.lifetime, 1., places=10)
+            self.assertIsNone(reduced_dipole_matrix_element(g, e))
+        self.assertIsNone(reduced_quadrupole_matrix_element(manifold['D3/2'], manifold['D5/2']))  # same term: M1, not E2
+        yb = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2'])
+        self.assertIsNone(reduced_quadrupole_matrix_element(*[next(l for l in yb.energy_levels if l.term_symbol == t) for t in ('S1/2', 'P1/2')]))
+        tabulated = dataclasses.replace(manifold['D5/2'], reduced_quadrupole_matrix_elements={'S1/2': 6.5})
+        self.assertEqual(reduced_quadrupole_matrix_element(g, tabulated), 6.5)
+        with self.assertRaises(IonSimError):
+            reduced_quadrupole_matrix_element(dataclasses.replace(g, reduced_quadrupole_matrix_elements={'D5/2': 6.5}), manifold['D5/2'])
 
 
 

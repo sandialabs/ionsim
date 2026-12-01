@@ -7,6 +7,7 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
+import dataclasses
 import inspect
 import itertools
 import unittest
@@ -702,9 +703,10 @@ class TestPhysicalDipoleCouplings(unittest.TestCase):
     def test_e2_absolute_normalization(self):
         """E2 Omega/E0 = (e k / 2 hbar) <e|(eps.r)(n.r)|g>, from H_E2 = -(e/2) x_i x_j d_i E_j. For eps perpendicular to n
         and an S state with <L||r^2 C^(2)||L'> = 1 a0^2 (= <r^2>), sum_m |<D m|(eps.r)(n.r)|S>|^2 = a0^4 <(eps.rhat)^2 (n.rhat)^2>
-        = a0^4 / 15, independent of geometry; the spin is a spectator, so the sum runs over D3/2 and D5/2."""
+        = a0^4 / 15, independent of geometry; the spin is a spectator, so the sum runs over D3/2 and D5/2. The lifetimes are
+        removed so that no reduced element is derived and the couplings are in orbital units."""
         atom = AtomicStructure.from_species(species='40Ca+', term_symbols=['S1/2', 'D3/2', 'D5/2'])
-        levels = atom.energy_levels
+        levels = [dataclasses.replace(level, lifetime=None) for level in atom.energy_levels]
         g = next(level for level in levels if level.term_symbol == 'S1/2' and level.mj == 0.5)
         k = 2. * np.pi / 729e-9
         reference = (const.e * k * const.value('Bohr radius')**2 / (2. * const.hbar))**2 / 15.
@@ -716,6 +718,43 @@ class TestPhysicalDipoleCouplings(unittest.TestCase):
                              for e in levels if e.term_symbol != 'S1/2']
                 self.assertAlmostEqual(sum(abs(c)**2 for c in couplings) / reference, 1., places=10)
 
+
+    def test_couplings_reproduce_decay_rate(self):
+        """With reduced elements derived from the lifetime, the couplings must give back the decay rate they came from,
+        independently of any reduced-element convention: by the golden rule, the rate from one excited sublevel into a
+        ground manifold is Gamma * branching_ratio = hbar omega^3 / (8 pi^2 eps0 c^3) int dOmega sum_pol sum_g |Omega/E0|^2,
+        with Omega/E0 the absorption coupling for light along n (k = omega/c). Checked for E1 (171Yb+ P1/2 -> S1/2, which
+        calibrates the relation) and E2 (40Ca+ D5/2 -> S1/2, D3/2 -> S1/2), which tests the derived element and the E2
+        prefactor together."""
+        # direction quadrature, exact for the low-order polynomials in n here
+        x, w = np.polynomial.legendre.leggauss(8)
+        phis = np.linspace(0., TPI, 16, endpoint=False)
+        directions = [(np.array([np.sqrt(1 - c**2) * np.cos(p), np.sqrt(1 - c**2) * np.sin(p), c]), wc * TPI / phis.size)
+                      for c, wc in zip(x, w) for p in phis]
+        cases = (('171Yb+', 'S1/2', 'P1/2', 1), ('40Ca+', 'S1/2', 'D5/2', 2), ('40Ca+', 'S1/2', 'D3/2', 2))
+        for species, lower, upper, k in cases:
+            with self.subTest(transition=f'{species} {upper} -> {lower}'):
+                levels = AtomicStructure.from_species(species=species, term_symbols=[lower, upper]).energy_levels
+                grounds = [level for level in levels if level.term_symbol == lower]
+                e = next(level for level in levels if level.term_symbol == upper)
+                omega = e.fine_energy - grounds[0].fine_energy
+                wavenumber = omega / const.c if k == 2 else None
+                # Coupling is linear in the polarization components: per-q couplings a_q, combined for each direction.
+                unit = {q: {p: float(p == q) for p in range(-k, k + 1)} for q in range(-k, k + 1)}
+                per_q = [{q: compute_coupling_amplitude_between_atomic_levels(g, e, unit[q], levels, k, wavenumber)
+                          for q in unit} for g in grounds]
+                integral = 0.
+                for n_hat, weight in directions:
+                    e1 = np.cross(n_hat, X if abs(n_hat[0]) < 0.9 else Y)
+                    e1 /= np.linalg.norm(e1)
+                    for eps in (e1, np.cross(n_hat, e1)):
+                        polarization = Polarization(eps)
+                        components = (polarization.dipole_components(Z) if k == 1
+                                      else polarization.quadrupole_components(n_hat, Z))
+                        integral += weight * sum(abs(sum(components[q] * a[q] for q in a))**2 for a in per_q)
+                rate = const.hbar * omega**3 / (8. * np.pi**2 * const.epsilon_0 * const.c**3) * integral
+                branching_ratio = (e.branching_ratios or {lower: 1.})[lower]
+                self.assertAlmostEqual(rate * e.lifetime / branching_ratio, 1., places=8)
 
 if __name__ == '__main__':
     unittest.main()
