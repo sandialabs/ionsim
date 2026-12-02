@@ -241,46 +241,43 @@ class DissipatorSpontaneousEmission(Dissipator):
 
             channels = {}  # (ground term symbol, k, q) -> coherent lowering matrix of this DOF
             def add_decay(to_index: int, from_index: int, rate: float):
+                """ Appends list of lindblad operators """ 
                 lowering_matrix = np.zeros((dimension, dimension))
                 lowering_matrix[to_index, from_index] = np.sqrt(rate)
                 lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(lowering_matrix, [dof]), 0.))
 
             for e_level in excited:
+                # Compute decay amplitude and then rate |amp|^2 for each decay pathway 
                 amplitudes = cls._decay_amplitudes(e_level, ground, require_paths=not decay_to_sink, multipole_orders=multipole_orders)
                 rates = [(g_level, abs(amplitude)**2) for g_level, _, _, amplitude in amplitudes]
                 if coherent_channels:
+                    # Bookkeep decays by signed amplitude
                     for g_level, k, q, amplitude in amplitudes:
                         matrix = channels.setdefault((g_level.term_symbol, k, q), np.zeros((dimension, dimension)))
                         matrix[level_index[g_level.name], level_index[e_level.name]] += amplitude
                 else:
+                    # Bookkeep decays by rate 
                     for g_level, rate in rates:
                         add_decay(level_index[g_level.name], level_index[e_level.name], rate)
+
                 if decay_to_sink:
                     remaining = 1. / e_level.lifetime - sum(rate for _, rate in rates)
                     if remaining > NUMERICAL_EQUIVALENCE_THRESHOLD / e_level.lifetime:
                         add_decay(sinks[0], level_index[e_level.name], remaining)
+
             for matrix in channels.values():
                 if np.any(np.abs(matrix) > 0.):
                     lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(matrix, [dof]), 0.))
 
         return cls(basis, lindblad_operators, frame_energies, sparse)
 
-    @classmethod
-    def _decay_rates(cls, e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
-                     require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
-        """ Decay rates (1/s) from e_level to each ground level, one entry per (ground level, polarization q) path.
-
-            Raises if there are no paths and require_paths is True.
-        """
-        return [(g_level, abs(amplitude)**2) for g_level, _, _, amplitude
-                in cls._decay_amplitudes(e_level, ground_levels, require_paths, multipole_orders)]
-
+    @staticmethod
     def _decay_amplitudes(e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
                           require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
-        """ Signed decay amplitudes (1/sqrt(s)) from e_level, one entry (ground level, k, q, amplitude) per path, with
+        """ A list of tuples -- signed decay amplitudes (1/sqrt(s)) from e_level, one tuple (ground level, k, q, amplitude) per path, with
             |amplitude|^2 the partial decay rate of that path (see from_atomic_structure_data).
 
-            Raises if there are no paths and require_paths is True.
+            Raises if there are no paths and require_paths is True. 
         """
         lifetime = e_level.lifetime
         if not isinstance(lifetime, (int, float)) or lifetime <= 0:
