@@ -158,6 +158,7 @@ class Basis(ABC):
         if len(current_dofs) == 1:
             return self.enlarge_one_dof_matrix(matrix, current_dofs[0])
         else:
+            # TODO: Implement this in this branch  
             raise IonSimError('Enlarging a matrix for more than one degree of freedom is not currently implemented.')
 
     def enlarge_matrix_function(self, matrix_function: Callable, current_dofs: list[DegreeOfFreedom]):
@@ -169,6 +170,7 @@ class Basis(ABC):
             if len(current_dofs) == 1:
                 return self.enlarge_one_dof_matrix(matrix_function(*args, **kwargs), current_dofs[0])
             else:
+                # TODO: Implement this in this branch  
                 raise IonSimError('Enlarging a matrix function for more than one degree of freedom is not currently implemented.')
         return wrapper
 
