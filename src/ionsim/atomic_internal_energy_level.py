@@ -57,6 +57,16 @@ class AtomicInternalEnergyLevel(EnergyLevel):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
 
     @property
+    def parity(self) -> int | None:
+        """ Parity (+1 or -1) of the level, or None if it is not known (e.g. j1l2-coupled levels).
+
+            LS-coupled level classes return (-1)^L, the configuration parity (-1)^(sum of electron l) for one
+            valence electron and for configurations such as sp and sd, which covers the current species configs. It is not
+            general (e.g. p^2 3P has L = 1 but even parity); DissipatorSpontaneousEmission accepts multipole_orders for such levels.
+        """
+        return None
+
+    @property
     def hyperfine_energy_shift(self):
         """The energy shift of the level from the hyperfine interaction."""
         return self.hyperfine_A/2 * (
@@ -101,6 +111,7 @@ class LSFineLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None=None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -114,6 +125,11 @@ class LSFineLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return 'ls'
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -132,6 +148,7 @@ class LSHyperfineLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None=None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -141,6 +158,11 @@ class LSHyperfineLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return 'ls'
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -160,6 +182,7 @@ class LSBackGoudsmitLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None=None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -169,6 +192,11 @@ class LSBackGoudsmitLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return 'ls' 
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -204,6 +232,7 @@ class LSPaschenBackLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None=None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -213,6 +242,11 @@ class LSPaschenBackLevel(AtomicInternalEnergyLevel):
     def coupling_scheme(self):
         """The coupling scheme for the electronic orbital and spin angular momenta."""
         return None 
+
+    @property
+    def parity(self) -> int:
+        """Parity (-1)^L of the LS-coupled level (see AtomicInternalEnergyLevel.parity)."""
+        return (-1)**int(round(self.l))
 
     @property
     def name(self):
@@ -247,6 +281,7 @@ class J1L2FineLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None=None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -282,6 +317,7 @@ class J1L2HyperfineLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None = None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -313,6 +349,7 @@ class J1L2BackGoudsmitLevel(AtomicInternalEnergyLevel):
     lifetime: float | None=None 
     branching_ratios: dict[str, float] | None = None 
     reduced_dipole_matrix_elements: dict[str, float] | None = None
+    reduced_quadrupole_matrix_elements: dict[str, float] | None = None
     hyperfine_B: float | None=None
 
     def __post_init__(self):
@@ -399,11 +436,38 @@ def _orbital_reduction_factor(ground_level: AtomicInternalEnergyLevel, excited_l
                           f"got {type(ground_level).__name__} and {type(excited_level).__name__}.")
     l, lp = _as_rational(ground_level.l), _as_rational(excited_level.l)
     # The ground level's spin is used for both levels. For a spin-changing (intercombination) transition, e.g.
-    # 1S0 -> 3P1, pure LS coupling gives zero; this factor then only provides the angular dependence, and the
+    # 1S0 -> 3P1 in 171Yb, pure LS coupling gives zero; this factor then only provides the angular dependence, and the
     # reduced matrix element must be an effective value for that transition.
     s = _as_rational(ground_level.s)
     j, jp = _as_rational(ground_level.j), _as_rational(excited_level.j)
     return (-1)**(jp + l + k + s) * sympy.sqrt((2*jp + 1) * (2*l + 1)) * wigner_6j(l, lp, k, jp, j, s)
+
+
+def electric_multipole_order(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> int | None:
+    """Electric multipole order of a transition from parity: 1 (E1) if the parity changes, 2 (E2) if not, None if either
+    level's parity is unknown (callers decide how to treat that case)."""
+    ground_parity, excited_parity = ground_level.parity, excited_level.parity
+    if ground_parity is None or excited_parity is None:
+        return None
+    return 1 if ground_parity != excited_parity else 2
+
+
+def _orbital_reduction_sign(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, k: int) -> float:
+    """Sign of the LS orbital reduction factor <J||T^(k)||J'>/<L||T^(k)||L'>; +1 for non-LS levels or a vanishing factor."""
+    if ground_level.parity is None or excited_level.parity is None:
+        return 1.
+    factor = float(_orbital_reduction_factor(ground_level, excited_level, k))
+    return float(np.sign(factor)) if factor != 0. else 1.
+
+
+def reduced_matrix_element_sign(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, k: int) -> float:
+    """Sign of <J_ground||T^(k)||J_excited>: that of the tabulated or derived reduced element (reduced_multipole_matrix_element);
+    if none is available, that of the LS orbital reduction factor; +1 if neither is available. Errors in the tabulated
+    data (e.g. an element stored on the lower manifold) propagate."""
+    element = reduced_multipole_matrix_element(ground_level, excited_level, k)
+    if element is not None and element != 0.:
+        return float(np.sign(element))
+    return _orbital_reduction_sign(ground_level, excited_level, k)
 
 
 def compute_multipole_amplitude(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel,
@@ -481,26 +545,122 @@ def compute_hyperfine_clebsch_gordan_coefficient(ground_level: AtomicInternalEne
     return compute_multipole_amplitude(ground_level, excited_level, multipole_order, q, include_J_J_prime_matrix_element=False)
 
 
-def reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> float | None:
-    """ E1 reduced matrix element <J_ground || e r || J_excited> / (e a0) in Steck's convention, or None if not available.
+def reduced_multipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, multipole_order: int) -> float | None:
+    """ Reduced matrix element <J_ground || T^(k) || J_excited> / (e a0^k) of the electric multipole of rank
+        k = multipole_order, in Steck's convention, or None if not available:
+            k = 1 (E1): T^(1) = e r,             in units of e a0    (config key reduced_dipole_matrix_elements)
+            k = 2 (E2): T^(2) = e r^2 C^(2),     in units of e a0^2  (config key reduced_quadrupole_matrix_elements)
+        with C^(k)_q = sqrt(4 pi / (2k + 1)) Y_kq (C^(2)_0 = (3 cos^2 theta - 1)/2); e r^2 C^(2) is the quadrupole operator
+        of the standard E2 decay rate below.
 
-        Steck convention:
-            <J mJ| e r_q |J' mJ'> = <J||er||J'> <J mJ|J' mJ'; 1 q>,
-        so that the strength out of a lower sublevel summed over upper sublevels is |<J||er||J'>|^2 and the partial decay
-        rate of the upper manifold into the lower one is
-            Gamma * branching_ratio = omega_0^3 / (3 pi eps0 hbar c^3) (2J + 1)/(2J' + 1) |<J||er||J'>|^2
+        Steck convention (lower level J first, as in compute_multipole_amplitude):
+            <J mJ| T^(k)_q |J' mJ'> = <J||T^(k)||J'> (-1)^(J'-k+mJ) sqrt(2J+1) (J' k J; mJ' q -mJ),
+        so that the strength out of a lower sublevel summed over upper sublevels is |<J||T^(k)||J'>|^2 and the partial
+        decay rate of the upper manifold into the lower one is
+            Gamma * branching_ratio = omega_0^(2k+1) / (N_k eps0 hbar c^(2k+1)) (2J + 1)/(2J' + 1) |<J||T^(k)||J'>|^2,
+        N_1 = 3 pi, N_2 = 60 pi.
 
-        Note: Tables in the Edmonds convention (line strength S = |<J||d||J'>|^2) are larger by sqrt(2J + 1), J the lower level; divide by it before entering them in a config file.
+        Note: tables in the Edmonds convention (line strength S = |<J||T^(k)||J'>|^2, used e.g. for most E2 data) are
+        larger by sqrt(2J + 1), J the lower level; divide by it before entering them in a config file.
+
+        A tabulated value (the config key above, on the excited level, keyed by the ground term symbol) is used when present. 
+        Otherwise the element is derived from the excited level's lifetime and branching ratio by inverting the
+        relation above (in derived_reduced_multipole_matrix_element()), or None if that is not possible.
     """
-    elements = excited_level.reduced_dipole_matrix_elements
+    _MULTIPOLE_NAMES = {1: 'dipole', 2: 'quadrupole'}
+    _REDUCED_ELEMENT_ATTRIBUTES = {1: 'reduced_dipole_matrix_elements', 2: 'reduced_quadrupole_matrix_elements'}
+    if multipole_order not in _REDUCED_ELEMENT_ATTRIBUTES:
+        raise IonSimError(f"Multipole order must be 1 (E1 dipole) or 2 (E2 quadrupole), got {multipole_order}.")
+    attribute = _REDUCED_ELEMENT_ATTRIBUTES[multipole_order]
+    elements = getattr(excited_level, attribute, None)
     if elements and ground_level.term_symbol in elements:
         return float(elements[ground_level.term_symbol])
-    reverse = ground_level.reduced_dipole_matrix_elements
+    reverse = getattr(ground_level, attribute, None)
     if reverse and excited_level.term_symbol in reverse:
-        raise IonSimError(f"A reduced dipole matrix element for {ground_level.term_symbol} -> {excited_level.term_symbol} is stored "
-                          f"on the lower manifold {ground_level.term_symbol}. As for branching_ratios, store it on the upper "
-                          f"manifold ({excited_level.term_symbol}), keyed by the lower manifold's term symbol.")
-    return None
+        raise IonSimError(f"A reduced {_MULTIPOLE_NAMES[multipole_order]} matrix element for {ground_level.term_symbol} -> "
+                          f"{excited_level.term_symbol} is stored on the lower manifold {ground_level.term_symbol}. As for "
+                          f"branching_ratios, store it on the upper manifold ({excited_level.term_symbol}), keyed by the lower "
+                          f"manifold's term symbol.")
+    return derived_reduced_multipole_matrix_element(ground_level, excited_level, multipole_order)
+
+
+def reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> float | None:
+    """ E1 reduced matrix element <J_ground || e r || J_excited> / (e a0) (Steck convention), or None if not available.
+        See reduced_multipole_matrix_element. """
+    return reduced_multipole_matrix_element(ground_level, excited_level, 1)
+
+
+def reduced_quadrupole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> float | None:
+    """ E2 reduced matrix element <J_ground || e r^2 C^(2) || J_excited> / (e a0^2) (Steck convention), or None if not
+        available. See reduced_multipole_matrix_element. """
+    return reduced_multipole_matrix_element(ground_level, excited_level, 2)
+
+
+def derived_reduced_multipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel, multipole_order: int) -> float | None:
+    """ Reduced element <J_ground || T^(k) || J_excited> / (e a0^k) (Steck convention, see reduced_multipole_matrix_element)
+        derived from the excited level's lifetime and branching ratio into the ground manifold, or None if they are not
+        available:
+
+            |<J||T^(k)||J'>| = sqrt( (branching_ratio / lifetime) N_k eps0 hbar c^(2k+1) (2J' + 1) / (omega_0^(2k+1) (2J + 1)) ) / (e a0^k)
+
+        with omega_0 the difference of the manifolds' fine-structure energies. Conventions follow the config data:
+            - branching_ratios is keyed by the ground term symbol; a level without branching_ratios is taken to decay only
+              to this ground manifold (as in DissipatorSpontaneousEmission). A ground manifold missing from
+              branching_ratios is not a decay channel, and None is returned.
+            - The decay must have multipole order k: E1 if the parity changes, E2 if it does not. Levels without a known
+              parity (e.g. j1l2 coupling) are assumed E1, as in DissipatorSpontaneousEmission. None is returned otherwise.
+            - The whole partial rate is attributed to the Ek decay. Within one term (same n, L and S, e.g. D3/2 and D5/2),
+              where M1 emission dominates, no E2 element is derived (None). Other parity-conserving decays with a
+              competing M1 rate give an overestimated E2 element.
+            - The excited manifold must lie above the ground manifold (None otherwise).
+            - Sign: the sign of the LS orbital reduction factor <J||T^(k)||J'>/<L||T^(k)||L'> (Steck Eq. 36), so that elements
+              derived for different fine-structure manifolds keep the same relative signs as the orbital-units (6j)
+              amplitudes. The sign is +1 when that factor is unavailable (non-LS levels) or vanishes (e.g. spin-forbidden
+              lines in pure LS).
+            - see reference https://arxiv.org/pdf/quant-ph/9702053 for k = 2 in eq. 5.10, https://steck.us/alkalidata/rubidium87numbers.1.6.pdf for k = 1 (eq. 38) 
+    """
+    # Tabulated reduced elements per multipole order (config key of the excited level) and the decay-rate denominators N_k
+    # in Gamma * branching_ratio = omega_0^(2k+1) / (N_k eps0 hbar c^(2k+1)) (2J + 1)/(2J' + 1) |<J||T^(k)||J'>|^2.
+    _DECAY_RATE_DENOMINATORS = {1: 3. * np.pi, 2: 60. * np.pi}
+
+    k = multipole_order
+    if k not in _DECAY_RATE_DENOMINATORS:
+        raise IonSimError(f"Multipole order must be 1 (E1 dipole) or 2 (E2 quadrupole), got {multipole_order}.")
+    lifetime = getattr(excited_level, 'lifetime', None)
+    if not isinstance(lifetime, (int, float)) or lifetime <= 0:
+        return None
+    branching_ratios = getattr(excited_level, 'branching_ratios', None)
+    if branching_ratios is None:
+        branching_ratio = 1.
+    elif ground_level.term_symbol in branching_ratios:
+        branching_ratio = float(branching_ratios[ground_level.term_symbol])
+    else:
+        return None
+    if branching_ratio <= 0.:
+        return None
+
+    decay_order = electric_multipole_order(ground_level, excited_level)
+    if (1 if decay_order is None else decay_order) != k:
+        return None  # the decay is not of this multipole order (unknown parity is assumed E1)
+    if k == 2 and all(getattr(ground_level, attribute, None) is not None
+                      and getattr(ground_level, attribute, None) == getattr(excited_level, attribute, None)
+                      for attribute in ('n', 'l', 's')):
+        return None  # fine-structure levels of one term (e.g. D3/2 and D5/2) decay mainly by M1, not E2
+
+    omega_0 = excited_level.fine_energy - ground_level.fine_energy
+    if omega_0 <= 0.:
+        return None  # not a decay of the 'excited' level into the 'ground' level
+    j, jp = float(ground_level.j), float(excited_level.j)
+    magnitude_SI = np.sqrt(branching_ratio / lifetime * _DECAY_RATE_DENOMINATORS[k] * const.epsilon_0 * const.hbar
+                           * const.c**(2*k + 1) * (2. * jp + 1.) / (omega_0**(2*k + 1) * (2. * j + 1.)))
+    magnitude = magnitude_SI / (const.e * const.value('Bohr radius')**k)
+
+    return float(_orbital_reduction_sign(ground_level, excited_level, k) * magnitude)
+
+
+def derived_reduced_dipole_matrix_element(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel) -> float | None:
+    """ E1 element derived from lifetime and branching ratio; see derived_reduced_multipole_matrix_element. """
+    return derived_reduced_multipole_matrix_element(ground_level, excited_level, 1)
 
 
 def compute_rabi_frequency_between_atomic_levels(ground_level: AtomicInternalEnergyLevel, excited_level: AtomicInternalEnergyLevel,
@@ -524,21 +684,30 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
         (Omega/2)|e><g|.
 
         E1: Omega = <e| e r . eps |g> E0 / hbar (Steck's convention, e.g. I/I_sat = 2 Omega^2 / Gamma^2). 
-            - Uses reduced dipole matrix element if available for a genuine rabi frequency 
-            - if reduced dipole matrix element is unavailable, the rabi frequency is in units of the orbital reduced matrix element <L||r||L'> / a0, 
+            - Uses the reduced dipole matrix element (tabulated, or derived from the lifetime; reduced_multipole_matrix_element)
+              if available, for a Rabi frequency in physical units.
+            - Otherwise the Rabi frequency is in units of the orbital reduced matrix element <L||r||L'> / a0,
                 i.e. it assumes <L||r||L'> = 1 a0.
 
-        E2: in units of <L||r^2 C^(2)||L'> / a0^2. The absolute E2 prefactor (factor 2 below) 
-            depends on the quadrupole-operator convention; relative E2 couplings (angular factors, polarization and k dependence) are unaffected.
+        E2: Omega = e E0 k <e| (eps.r)(n.r) |g> / (2 hbar) (times i, see below).
+            - Uses the reduced quadrupole matrix element <J||e r^2 C^(2)||J'> (tabulated, or derived from the lifetime)
+              if available, for a Rabi frequency in physical units.
+            - Otherwise it is in units of the orbital reduced element <L||r^2 C^(2)||L'> / a0^2 (Steck convention, lower
+              level first; for S <-> D this equals the radial integral <r^2>/a0^2), i.e. it assumes 1 a0^2.
+            This follows from the multipolar (PZW) Hamiltonian H_E2 = -(e/2) sum_ij x_i x_j d_i E_j
+            = -(1/6) sum_ij Q_ij d_i E_j, with Q_ij = e(3 x_i x_j - r^2 delta_ij); the same Hamiltonian reproduces the
+            standard spontaneous E2 rate A = omega^5 |<J||Q||J'>|^2 / (60 pi eps0 hbar c^5 (2J'+1)) (Q = e r^2 C^(2), Edmonds).
+            - see https://arxiv.org/pdf/quant-ph/9702053 eq. 4.2, 4.8 
 
         polarization_components maps q to the polarization's rank-k spherical component: eps_q for E1
         (Polarization.dipole_components), C_q for E2 (Polarization.quadrupole_components), with q = m_e - m_g.
             The absorption matrix element is <e| T^(k) . eps |g> = sum_q c_q <e| T^(k)_q |g>, with <e| T^(k)_q |g> from
             compute_multipole_amplitude (same q convention).
 
-        E2 uses the field gradient of a plane wave, E0 eps exp(i k n.r): the coupling is i k E0 sum_ij eps_i n_j x_i x_j,
-        and sum_ij eps_i n_j x_i x_j = sqrt(2/3) r^2 sum_q C_q C^(2)_q, so E2 carries an extra factor i k a0 sqrt(2/3)
-        relative to E1. wavenumber (rad/m) is required for E2.
+        E2 uses the field gradient of a plane wave, E0 eps exp(i k n.r): the coupling is (i k E0 / 2) sum_ij eps_i n_j x_i x_j,
+        and sum_ij eps_i n_j x_i x_j = sqrt(2/3) r^2 sum_q C_q C^(2)_q, so E2 carries an extra factor (i k a0 / 2) sqrt(2/3)
+        relative to E1. The factor i (from the gradient) is the phase of the E2 element relative to the E1 convention
+        above. wavenumber (rad/m) is required for E2. The sqrt(2/3) comes from IonSim's normalization for the rank-2 basis.
     """  
     if ground_level not in atomic_levels:
         raise ValueError(f"Ground level {ground_level.name} not found in the atomic structure {atomic_levels}.")
@@ -552,9 +721,9 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
                           f"{multipole_order}, e.g. Polarization.dipole_components(quantization_axis) or "
                           f"Polarization.quadrupole_components(propagation_direction, quantization_axis).")
 
-    # E1 with a tabulated <J||er||J'>: angular amplitudes in units of <J||er||J'> (Steck), times its value in e a0.
-    # Otherwise: angular amplitudes in units of the orbital reduced element <L||T^(k)||L'>, taken as 1 a0^k.
-    reduced_element = reduced_dipole_matrix_element(ground_level, excited_level) if multipole_order == 1 else None
+    # With a tabulated or lifetime-derived <J||T^(k)||J'>: angular amplitudes in units of <J||T^(k)||J'> (Steck), times its
+    # value in e a0^k. Otherwise: angular amplitudes in units of the orbital reduced element <L||T^(k)||L'>, taken as 1 a0^k.
+    reduced_element = reduced_multipole_matrix_element(ground_level, excited_level, multipole_order)
     in_orbital_units = reduced_element is None
 
     # Absorption matrix element <e| T . eps |g> = sum_q c_q <e| T_q |g>.
@@ -572,6 +741,7 @@ def compute_coupling_amplitude_between_atomic_levels(ground_level: AtomicInterna
     if multipole_order == 2:
         if wavenumber is None:
             raise IonSimError("E2 coupling amplitudes need the laser wavenumber (rad/m).")
-        # E2 keeps its previous absolute normalization (the factor 2) until it is benchmarked; see the docstring.
-        coupling *= 2. * 1j * wavenumber * const.value('Bohr radius') * np.sqrt(2. / 3.)
+        # The 1/2 is the 1/2 of H_E2 = -(e/2) x_i x_j d_i E_j (see the docstring); benchmarked against a direct
+        # spherical-harmonic calculation and, through the golden rule, the standard E2 decay rate.
+        coupling *= 0.5 * 1j * wavenumber * const.value('Bohr radius') * np.sqrt(2. / 3.)
     return coupling
