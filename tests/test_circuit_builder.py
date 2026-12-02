@@ -61,7 +61,7 @@ class TestCircuitBuilder(unittest.TestCase):
 
         unitary = 2**-0.5 * np.array([[1, 1], [1, 1]])
 
-        def custom_gate(qubits, params, basis, noise):
+        def custom_gate(qubits, params, basis, noise, context):
             dofs = [basis.degrees_of_freedom[i] for i in qubits]
             return Gate.from_unitary(basis, unitary, dofs)
 
