@@ -10,7 +10,6 @@
 from dataclasses import dataclass
 import numpy as np
 from scipy.sparse import csr_matrix
-from typing import Callable
 from functools import cached_property
 from icecream import ic
 
@@ -21,15 +20,6 @@ from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD, SMALLEST_ENERGY_SCALE
 from ionsim.custom_math import solve_time_evolution_equation
 from ionsim.multi_operator import MultiOperator
 from ionsim.ionsim_error import IonSimError
-
-def all_none(mod_functions: list):
-    return all(modulation_function is None for modulation_function in mod_functions)
-
-def all_same(mod_functions: list):
-    if all(mod is mod_functions[0] for mod in mod_functions):
-        return True
-    return False
-
 
 @dataclass(frozen=True, eq=False)
 class Hamiltonian(MultiOperator):
@@ -57,31 +47,6 @@ class Hamiltonian(MultiOperator):
     @property
     def energy_shift_modulation_functions(self):
         return [operator.modulation_function for operator in self.energy_shift_operators]
-
-    @property
-    def modulation_functions(self):
-        mod_functions = self.coupling_modulation_functions
-        mod_functions.extend(self.energy_shift_modulation_functions)
-        return mod_functions
-
-    @property
-    def all_rates_are_zero(self):
-        sparse_H0, sparse_H0_shifts, sparse_Hints, sparse_rates = self.H0_H0Shifts_Hints_and_rates
-        if all(rate_matrix.getnnz() == 0 for rate_matrix in sparse_rates):
-            return True
-        return False
-
-    @property
-    def all_ints_are_isolated(self):
-        sparse_H0, sparse_H0_shifts, sparse_Hints, sparse_rates = self.H0_H0Shifts_Hints_and_rates
-        for Hint in sparse_Hints:
-            rows, cols = Hint.nonzero()
-            for Hint_p in sparse_Hints:
-                if Hint_p is not Hint:
-                    rows_p, cols_p = Hint_p.nonzero()
-                    if any((row, col) in zip(rows_p, cols_p) for row, col in zip(rows, cols)):
-                        return False
-        return True
 
     @cached_property
     def H0_H0Shifts_Hints_and_rates(self):
@@ -118,182 +83,19 @@ class Hamiltonian(MultiOperator):
         return H0, H0_shifts, Hints, rates 
 
     @cached_property
-    def build_matrix_function(self) -> Callable: 
-        """A function that computes the Hamiltonian at a specified time."""
+    def terms(self) -> list[tuple]:
+        """ H(t) = H0 + sum_k f_k(t) H0_shift_k + Hint(t) + Hint(t)^dagger, with Hint(t) = sum_k g_k(t) Hint_k o exp(-1j rate_k t)
+            (o: elementwise product), as a list of terms (matrix, rate, modulation), from which get_matrix() and
+            apply_to_wavefunction() are both built. Hint_k^dagger has rate -rate_k^T and modulation conj(g_k).
+        """
         sparse_H0, sparse_H0_shifts, sparse_Hints, sparse_rates = self.H0_H0Shifts_Hints_and_rates
-
-        if self.sparse:
-            H0 = sparse_H0
-            H0_shifts = sparse_H0_shifts
-            Hints = sparse_Hints
-            rates = sparse_rates
-        else:
-            H0 = sparse_H0.toarray()
-            H0_shifts = []
-            for H_shift in sparse_H0_shifts:
-                H0_shifts.append(H_shift.toarray())
-
-            Hints, rates = [], []
-            for Hint, rate_matrix in zip(sparse_Hints, sparse_rates):
-                Hints.append(Hint.toarray())
-                rates.append(rate_matrix.toarray())
-
-        if self.all_rates_are_zero:
-            if self.sparse:
-                def _hamiltonian_function(t: float):
-                    if not all_none(self.coupling_modulation_functions):
-                        Hint = csr_matrix(([0], ([0], [0])), shape=(self.size, self.size), dtype='complex')
-                        if all_same(self.coupling_modulation_functions) and self.coupling_modulation_functions[0] is not None:
-                            Hint += np.sum(Hints, axis=0).multiply(self.coupling_modulation_functions[0](t))
-                        else:
-                            for ham, mod in zip(Hints, self.coupling_modulation_functions):
-                                if mod is None:
-                                    Hint += ham
-                                else:
-                                    Hint += ham.multiply(mod(t))
-                    else:
-                        Hint = np.sum(Hints, axis=0)
-                    Hint += Hint.conj().transpose()
-                        
-                    if not all_none(self.energy_shift_modulation_functions):
-                        H0_shift = csr_matrix(([0], ([0], [0])), shape=(self.size, self.size), dtype='complex')
-                        if all_same(self.energy_shift_modulation_functions) and self.energy_shift_modulation_functions[0] is not None:
-                            H0_shift += np.sum(H0_shifts, axis=0).multiply(self.energy_shift_modulation_functions[0](t))
-                        else:
-                            for ham, mod in zip(H0_shifts, self.energy_shift_modulation_functions):    
-                                if mod is None:
-                                    H0_shift += ham
-                                else:
-                                    H0_shift += ham.multiply(mod(t))
-                    else:
-                        H0_shift = np.sum(H0_shifts, axis=0)
-
-                    return H0 + H0_shift + Hint
-            else:
-                def _hamiltonian_function(t: float):
-                    if not all_none(self.coupling_modulation_functions):
-                        Hint = np.zeros((self.size, self.size), dtype='complex')
-                        if all_same(self.coupling_modulation_functions) and self.coupling_modulation_functions[0] is not None:
-                            Hint += np.sum(Hints, axis=0) * self.coupling_modulation_functions[0](t)
-                        else:
-                            for Ham, mod in zip(Hints, self.coupling_modulation_functions):
-                                if mod is None:
-                                    Hint += Ham 
-                                else:
-                                    Hint += Ham * mod(t)
-                    else:
-                        Hint = np.sum(Hints, axis=0); 
-                    Hint += Hint.conj().T 
-                            
-                    if not all_none(self.energy_shift_modulation_functions):
-                        H0_shift = np.zeros((self.size, self.size), dtype='complex')
-                        if all_same(self.energy_shift_modulation_functions) and self.energy_shift_modulation_functions[0] is not None:
-                            H0_shift += np.sum(H0_shifts, axis=0) * self.energy_shift_modulation_functions[0](t)
-                        else:
-                            for Ham, mod in zip(H0_shifts, self.energy_shift_modulation_functions):
-                                if mod is None:
-                                    H0_shift += Ham
-                                else:
-                                    H0_shift += Ham * mod(t)
-                    else:
-                        H0_shift = np.sum(H0_shifts, axis=0)
-
-                    return H0 + H0_shift + Hint
-        else:
-            if self.sparse:
-                def _hamiltonian_function(t: float):
-                    H0_shift = csr_matrix(([0], ([0], [0])), shape=(self.size, self.size), dtype='complex') 
-                    Hint = csr_matrix(([0], ([0], [0])), shape=(self.size, self.size), dtype='complex') 
-                    for Ham, rate_matrix, mod in zip(Hints, rates, self.coupling_modulation_functions):
-                        phase_factor_minus_one = rate_matrix.multiply(-1j*t).expm1() # equivalent to exp(-1j * rate * t) - 1
-                        Htemp = Ham + Ham.multiply(phase_factor_minus_one)
-                        if mod is not None:
-                            Hint += Htemp.multiply(mod(t))
-                        else:
-                            Hint += Htemp
-
-                    Hint += Hint.conj().transpose()
-
-                    for Ham, mod in zip(H0_shifts, self.energy_shift_modulation_functions):
-                        if mod is not None:
-                            H0_shift += Ham.multiply(mod(t))
-                        else:
-                            H0_shift += Ham
-
-                    return H0 + H0_shift + Hint
-            else:
-                if all_none(self.modulation_functions):
-                    if self.all_ints_are_isolated: # TODO: apply this check and simplification for other cases with nonzero rates.
-                        Ham = np.sum(Hints, axis=0)
-                        rate_matrix = np.sum(rates, axis=0)
-                        def _hamiltonian_function(t: float):
-                            Hint = Ham * np.exp(-1j * rate_matrix * t)
-                            Hint += Hint.conj().T
-                            return H0 + np.sum(H0_shifts, axis=0) + Hint
-                    else:
-                        def _hamiltonian_function(t: float):
-                            Hint = np.zeros((self.size, self.size), dtype='complex')
-                            for Ham, rate_matrix in zip(Hints, rates):
-                                Hint += Ham * np.exp(-1j * rate_matrix * t)
-                            Hint += Hint.conj().T
-                            return H0 + np.sum(H0_shifts, axis=0) + Hint
-                else:
-                    if self.all_ints_are_isolated:
-                        def _hamiltonian_function(t: float):
-                            if all_same(self.coupling_modulation_functions):
-                                Ham = np.sum(Hints, axis=0)
-                                rate_matrix = np.sum(rates, axis=0)
-                                Hint = Ham * np.exp(-1j * rate_matrix * t) * self.coupling_modulation_functions[0](t)
-                            else:
-                                Hint = np.zeros((self.size, self.size), dtype='complex')
-                                for Ham, rate_matrix, mod in zip(Hints, rates, self.coupling_modulation_functions):
-                                    if mod is not None:
-                                        Hint += Ham * np.exp(-1j * rate_matrix * t) * mod(t)
-                                    else:
-                                        Hint += Ham * np.exp(-1j * rate_matrix * t)
-                            Hint += Hint.conj().T
-
-                            H0_shift = np.zeros_like(Hint)
-                            if all_same(self.energy_shift_modulation_functions):
-                                H0_shift = np.sum(H0_shifts, axis=0)
-                                if self.energy_shift_modulation_functions and self.energy_shift_modulation_functions[0] is not None: 
-                                    H0_shift *= self.energy_shift_modulation_functions[0](t)
-                            else:
-                                for Ham, mod in zip(H0_shifts, self.energy_shift_modulation_functions):
-                                    if mod is not None:
-                                        H0_shift += Ham * mod(t)
-                                    else:
-                                        H0_shift += Ham
-                            
-                            return H0 + H0_shift + Hint
-                    else:
-                        def _hamiltonian_function(t: float):
-                            Hint = np.zeros((self.size, self.size), dtype='complex')
-                            for Ham, rate_matrix, mod in zip(Hints, rates, self.coupling_modulation_functions):
-                                if mod is not None:
-                                    Hint += Ham * np.exp(-1j * rate_matrix * t) * mod(t)
-                                else:
-                                    Hint += Ham * np.exp(-1j * rate_matrix * t) 
-                            Hint += Hint.conj().T
-
-                            H0_shift = np.zeros_like(Hint)
-                            for Ham, mod in zip(H0_shifts, self.energy_shift_modulation_functions):
-                                if mod is not None:
-                                    H0_shift += Ham * mod(t)
-                                else:
-                                    H0_shift += Ham
-
-                            return H0 + H0_shift + Hint
-
-        return _hamiltonian_function
+        energy_shifts = [(H_shift, None, f) for H_shift, f in zip(sparse_H0_shifts, self.energy_shift_modulation_functions)]
+        couplings = list(zip(sparse_Hints, sparse_rates, self.coupling_modulation_functions))
+        conjugate = lambda g: None if g is None else (lambda t: np.conj(g(t)))
+        coupling_adjoints = [(Hint.conj().T, -rate.T, conjugate(g)) for Hint, rate, g in couplings]
+        return [(sparse_H0, None, None)] + energy_shifts + couplings + coupling_adjoints
 
     def evolve_wavefunction(self, initial_wavefunction: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
-        """Evolve a wavefunction by solving the time-dependent Schrodinger equation."""
+        """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) applied by apply_to_wavefunction()."""
         assert(self.size == len(initial_wavefunction))
-        import time
-        from icecream import ic
-        start = time.perf_counter()
-        result = solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, **kwargs)
-        end = time.perf_counter()
-        ic(f'Evolving wavefunction took {end-start} seconds.')
-        return result
+        return solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.apply_to_wavefunction, **kwargs)

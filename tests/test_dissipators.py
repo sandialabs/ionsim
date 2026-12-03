@@ -298,6 +298,51 @@ class TestDissipators(unittest.TestCase):
         with self.assertRaises(IonSimError):
             rho_t[-1].compute_operator_observable_expectation(C)
 
+    def test_lindbladian_action_matches_matrix(self):
+        ''' Test that applying the Lindbladian to a supervector equals multiplying by its matrix, for dense and sparse matrices.
+            Incorporates non-Hermitian supervector and H matrices -i (H rho - rho H^dagger).'''
+        qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        basis = StandardBasis([qubit])
+        frame_energies = [-state.energy for state in basis.states]
+        detuned_frequency = qubit.energy_levels[1].energy - qubit.energy_levels[0].energy + 2*np.pi*1e6  # time dependent in the frame
+        supervector = np.array([0.3, 0.2 - 0.1j, 0.5 + 0.4j, 0.7])
+        for sparse in [False, True]:
+            complex_shift = EnergyShiftOperator.from_matrix(basis, 1e4 * Pauli.Z, modulation_function=lambda t: 1. + 0.5j)
+            hamiltonian = Hamiltonian(basis, [CouplingOperator.from_matrix(basis, 1e5 * Pauli.plus, detuned_frequency), complex_shift], frame_energies, sparse=sparse)
+            dissipator = Dissipator(basis, [GeneralOperator.from_matrix(basis, 1e2 * Pauli.minus), GeneralOperator.from_matrix(basis, 1e2 * Pauli.Z)], frame_energies, sparse=sparse)
+            lindbladian = Lindbladian(hamiltonian=hamiltonian, dissipator=dissipator)
+            for t in [0., 1.3e-6]:
+                with self.subTest(sparse=sparse, t=t):
+                    np.testing.assert_allclose(lindbladian.apply_to_supervector(supervector, t), lindbladian.get_matrix(t) @ supervector, rtol=1e-12, atol=1e-8)
+
+    def test_multi_operator_action_matches_matrix(self):
+        ''' Test that applying a composite operator, or its Hermitian conjugate, to a wavefunction or to the columns of a matrix equals
+        multiplying by its matrix, for a time-dependent coupling, a modulated energy shift and a complex prefactor.'''
+        qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        basis = StandardBasis([qubit])
+        frame_energies = [-state.energy for state in basis.states]
+        detuned_frequency = qubit.energy_levels[1].energy - qubit.energy_levels[0].energy + 2*np.pi*1e6  # time dependent in the frame
+        operators = [CouplingOperator.from_matrix(basis, 1e5 * Pauli.minus, detuned_frequency, modulation_function=lambda t: np.cos(2*np.pi*1e5 * t)),
+                     EnergyShiftOperator.from_matrix(basis, 1e4 * Pauli.Z, modulation_function=lambda t: np.exp(1j * 2*np.pi*2e5 * t))]
+        rng = np.random.default_rng(0)
+        wavefunction, matrix = rng.normal(size=2) + 1j * rng.normal(size=2), rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))
+        for sparse in [False, True]:
+            operator = MultiOperator(basis, operators, frame_energies, sparse=sparse, prefactor=0.3 + 0.4j)
+            for t in [0., 1.3e-6]:
+                O = operator.get_matrix(t)
+                for x in [wavefunction, matrix]:
+                    with self.subTest(sparse=sparse, t=t, ndim=x.ndim):
+                        np.testing.assert_allclose(operator.apply_to_wavefunction(x, t), O @ x, rtol=1e-12, atol=1e-8)
+                        np.testing.assert_allclose(operator.apply_to_wavefunction(x, t, adjoint=True), O.conj().T @ x, rtol=1e-12, atol=1e-8)
+
+    def test_multi_operator_with_no_terms_is_zero(self):
+        ''' Test that a MultiOperator with no operators is the zero operator when applied as well as built.'''
+        qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        basis = StandardBasis([qubit])
+        operator = MultiOperator(basis, [], [-state.energy for state in basis.states], sparse=False)
+        for x in [np.ones(2), np.ones((2, 2))]:
+            np.testing.assert_array_equal(operator.apply_to_wavefunction(x, 0.), operator.get_matrix(0.) @ x)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -240,6 +240,38 @@ class TestGateFromLindbladian(unittest.TestCase):
                 solve.assert_not_called()
                 assert_array_close(fast_gate.process_matrix, gate.process_matrix, rtol=0, atol=1e-6)
 
+    def test_projection_by_states_of_whole_levels_matches_levels(self):
+        """ States that make up whole levels project onto the same product basis as those levels, on the master equation and on both
+            matrix-exponential paths. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        top_level = self.mode.energy_levels[-1]
+        states_to_project = [s for s in basis.states if top_level in s.components]
+        reference = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=[top_level], lindbladian_time_independent=False)
+        for options in [{'lindbladian_time_independent': False}, {'lindbladian_time_independent': True}, {'lindbladian_commutes_at_later_times': True}]:
+            with self.subTest(**options):
+                gate = Gate.from_lindbladian(basis, lindbladian, self.duration, states_to_project=states_to_project, **options)
+                self.assertEqual(len(gate.basis.states), len(reference.basis.states))
+                assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+
+    def test_projection_by_overlapping_levels(self):
+        """ A state that contains two of the levels to project out is projected out once, so the reduced basis keeps the remaining
+            3 of the 8 states: the ground spin level with the three lowest motional levels. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        levels_to_project = [self.spins[0].energy_levels[1], self.mode.energy_levels[-1]]
+        gate = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=levels_to_project, lindbladian_time_independent=True)
+        self.assertEqual(len(gate.basis.states), 3)
+        self.assertEqual(gate.process_matrix.shape, (9, 9))
+
+    def test_projection_by_states_that_are_not_a_product_raises(self):
+        """ Projecting out one state of a product basis leaves a subspace that a StandardBasis cannot represent, so the gate builder
+            must raise instead of returning a process matrix that does not match the reduced basis. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        with self.assertRaises(IonSimError):
+            Gate.from_lindbladian(basis, lindbladian, self.duration, states_to_project=[basis.states[-1]], lindbladian_time_independent=True)
+
     def test_from_hamiltonian_density_matrix_is_mixture_of_its_eigenvectors(self):
         """Test that a traced-out density matrix sum_k p_k |u_k><u_k| gives sum_k p_k G(u_k), where G(u) is the gate for the initial
             wavefunction u: a non-diagonal rho with distinct weights (including zero)."""
