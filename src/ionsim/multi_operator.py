@@ -44,11 +44,12 @@ class MultiOperator():
 
     def __post_init__(self):
         """Check that all operators belong to the same basis and have same dimensionality.""" 
-        size = len(self.basis.states) # cheaper than lindblad_operators[0].static_matrix.shape() 
-        shape = (size, size) 
+        # static_matrix is built in operator.basis, so its shape is fixed by the basis size; comparing sizes avoids building it.
+        size = len(self.basis.states)
         for operator in self.operators:
-            if len(operator.basis.states) != size and operator.static_matrix.shape() != shape:
-                raise IonSimError('All operators must be the same size and shape and live in the specified basis.')
+            if len(operator.basis.states) != size:
+                raise IonSimError(f'All operators must be the same size and live in the specified basis: {type(operator).__name__} '
+                                  f'has basis size {len(operator.basis.states)}, but the {type(self).__name__} basis has size {size}.')
 
     @property
     def size(self):
@@ -111,7 +112,7 @@ class MultiOperator():
                 continue
             try:
                 row, column = self.basis.state_indices[coupling.row_state], self.basis.state_indices[coupling.column_state]
-            except KeyError:
+            except KeyError as exc:
                 msg = []
                 if coupling.row_state not in self.basis.state_indices:
                     msg.append(f"{coupling.row_state=}")
