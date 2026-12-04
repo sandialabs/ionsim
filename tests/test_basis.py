@@ -12,7 +12,9 @@ import numpy as np
 from ionsim.degree_of_freedom import AtomicStructure, MotionalMode
 from ionsim.energy_level import EnergyEigenstate
 from ionsim.basis import StandardBasis, ZPauliBasis, XPauliBasis, PauliProductBasis
+from scipy.sparse import csr_matrix, issparse
 from ionsim.named_operators import Pauli
+from ionsim.ionsim_error import IonSimError
 from ionsim.process import Gate
 from ionsim.testing import assert_array_close
 
@@ -219,6 +221,121 @@ class TestBasis(unittest.TestCase):
             # Test symplectic representation 
             sympl = Pauli_2Q_basis.pauli_to_symplectic(l) 
             assert_array_close(sympl, expected_encodings[l]) 
+
+class TestEnlarge(unittest.TestCase):
+    """Embedding operators and superoperators on a subset of degrees of freedom into the full basis."""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(1234)
+        # Mixed local dimensions (2, 3, 3, 2) so that ordering mistakes cannot cancel by symmetry
+        qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        qutrit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2'], level_names=['S1/2,0,0', 'S1/2,1,0', 'P1/2,1,0'])
+        self.dofs = [qubit, qutrit, MotionalMode.from_frequency(frequency=3e6*2*np.pi, fock_dimension=3),
+                     MotionalMode.from_frequency(frequency=4e6*2*np.pi, fock_dimension=2)]
+        self.basis = StandardBasis(self.dofs)
+        # Single dof, adjacent, non-adjacent and reversed, three dofs, all dofs permuted
+        self.cases = [[self.dofs[i] for i in indices] for indices in [(2,), (1, 2), (3, 1), (2, 0, 3), (3, 2, 1, 0)]]
+
+    def _random_matrix(self, dim):
+        return self.rng.normal(size=(dim, dim)) + 1j*self.rng.normal(size=(dim, dim))
+
+    @staticmethod
+    def _dim(dofs):
+        return int(np.prod([len(dof.energy_levels) for dof in dofs]))
+
+    def _reference_enlarge(self, matrix, dofs):
+        """Independent reference: expand `matrix` in matrix units and enlarge each factor with enlarge_one_dof_matrix."""
+        dims = [len(dof.energy_levels) for dof in dofs]
+        result = np.zeros((self._dim(self.dofs),) * 2, dtype=complex)
+        for row, row_multi in enumerate(np.ndindex(*dims)):
+            for col, col_multi in enumerate(np.ndindex(*dims)):
+                term = np.eye(len(result), dtype=complex)
+                for dof, dim, i, j in zip(dofs, dims, row_multi, col_multi):
+                    unit = np.zeros((dim, dim))
+                    unit[i, j] = 1.
+                    term = term @ self.basis.enlarge_one_dof_matrix(unit, dof)
+                result += matrix[row, col] * term
+        return result
+
+    def test_enlarge_matrix(self):
+        for dofs in self.cases:
+            with self.subTest(dofs=[self.dofs.index(dof) for dof in dofs]):
+                matrix = self._random_matrix(self._dim(dofs))
+                assert_array_close(self.basis.enlarge_matrix(matrix, dofs), self._reference_enlarge(matrix, dofs))
+
+    def test_enlarge_superoperator(self):
+        """An embedded random channel, applied with the basis's supervector convention, equals sum_k K rho K^† on the full system."""
+        for dofs in self.cases:
+            with self.subTest(dofs=[self.dofs.index(dof) for dof in dofs]):
+                dim, n_kraus = self._dim(dofs), 3
+                isometry, _ = np.linalg.qr(self.rng.normal(size=(n_kraus*dim, dim)) + 1j*self.rng.normal(size=(n_kraus*dim, dim)))
+                kraus = [isometry[k*dim:(k+1)*dim] for k in range(n_kraus)]  # sum_k K^† K = I
+                superoperator = sum(np.kron(k.conj(), k) for k in kraus)
+
+                a = self._random_matrix(self._dim(self.dofs))
+                rho = a @ a.conj().T / np.trace(a @ a.conj().T)
+                full_kraus = [self._reference_enlarge(k, dofs) for k in kraus]
+                expected = sum(k @ rho @ k.conj().T for k in full_kraus)
+
+                full_superoperator = self.basis.enlarge_superoperator(superoperator, dofs)
+                actual = self.basis.compute_density_matrix_from_supervector(
+                    full_superoperator @ self.basis.compute_supervector_from_density_matrix(rho))
+                assert_array_close(actual, expected)
+
+    def test_sparse_input(self):
+        dofs = [self.dofs[3], self.dofs[1]]
+        for enlarge, dim in [(self.basis.enlarge_matrix, 6), (self.basis.enlarge_superoperator, 36)]:
+            with self.subTest(enlarge.__name__):
+                matrix = self._random_matrix(dim)
+                matrix[np.abs(matrix) < 1.] = 0.
+                sparse_result = enlarge(csr_matrix(matrix), dofs)
+                self.assertTrue(issparse(sparse_result))
+                assert_array_close(sparse_result.toarray(), enlarge(matrix, dofs))
+
+    def test_function_variants(self):
+        """The *_function variants match the direct methods for each set of arguments."""
+        dofs = [self.dofs[3], self.dofs[1]]
+        for enlarge_function, enlarge, dim in [(self.basis.enlarge_matrix_function, self.basis.enlarge_matrix, 6),
+                                               (self.basis.enlarge_superoperator_function, self.basis.enlarge_superoperator, 36)]:
+            with self.subTest(enlarge.__name__):
+                a, b = self._random_matrix(dim), self._random_matrix(dim)
+                def matrix_function(t):
+                    return np.cos(t) * a + np.sin(t) * b
+                enlarged = enlarge_function(matrix_function, dofs)
+                self.assertEqual(enlarged.__name__, 'matrix_function')
+                for t in (0., 0.7):
+                    assert_array_close(enlarged(t=t), enlarge(matrix_function(t), dofs))
+
+    def test_full_basis_in_order_is_unchanged(self):
+        basis = StandardBasis(self.dofs[:2])
+        matrix, superoperator = self._random_matrix(6), self._random_matrix(36)
+        function = lambda: matrix
+        self.assertIs(basis.enlarge_matrix(matrix, self.dofs[:2]), matrix)
+        self.assertIs(basis.enlarge_superoperator(superoperator, self.dofs[:2]), superoperator)
+        self.assertIs(basis.enlarge_matrix_function(function, self.dofs[:2]), function)
+        self.assertIs(basis.enlarge_superoperator_function(function, self.dofs[:2]), function)
+
+    def test_errors(self):
+        outsider = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        one_dof_basis = StandardBasis([self.dofs[0]])
+        dof_cases = [
+            ('dof not in basis', self.basis, [self.dofs[0], outsider]),
+            # Previously returned unchanged, e.g. passing the original dof to a basis with projected-out levels
+            ('as many dofs as the basis, none in it', one_dof_basis, [outsider]),
+            ('duplicate dofs', self.basis, [self.dofs[0], self.dofs[0]]),
+            ('no dofs', self.basis, []),
+        ]
+        for label, basis, dofs in dof_cases:
+            for enlarge in (basis.enlarge_matrix, basis.enlarge_superoperator):
+                with self.subTest(label, method=enlarge.__name__):
+                    with self.assertRaises(IonSimError):
+                        enlarge(np.eye(2), dofs)
+        with self.subTest('wrong shape'):
+            with self.assertRaises(IonSimError):
+                self.basis.enlarge_matrix(np.eye(5), self.dofs[:2])
+            with self.assertRaises(IonSimError):  # Hilbert-space matrix passed as a superoperator
+                self.basis.enlarge_superoperator(np.eye(6), self.dofs[:2])
+
 
 if __name__ == '__main__':
     unittest.main()
