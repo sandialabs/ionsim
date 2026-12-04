@@ -443,4 +443,4 @@ class Lindbladian:
         assert(self.size == len(initial_supervector))
         dynamical_matrix = lambda t: self.get_matrix(t) * 1j
         dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
-        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
+        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply_interaction=dynamical_action, **kwargs)

@@ -71,7 +71,7 @@ class TestCustomMath(unittest.TestCase):
                     matrix_times.append(t)
                     return matrix(t)
                 _, expected = solve_time_evolution_equation(matrix, y0, times[-1], times, ode_solver=ode_solver)
-                _, states = solve_time_evolution_equation(recorded_matrix, y0, times[-1], times, ode_solver=ode_solver, apply=lambda y, t: A(t) @ y)
+                _, states = solve_time_evolution_equation(recorded_matrix, y0, times[-1], times, ode_solver=ode_solver, apply_interaction=lambda y, t: A(t) @ y)
                 assert_array_close(states, expected, rtol=0, atol=1e-12)
                 self.assertGreater(np.abs(np.array(states)[-1] - y0).max(), 0.1)  # the state does change
                 if ode_solver != 'zvode':

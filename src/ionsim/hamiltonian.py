@@ -98,4 +98,4 @@ class Hamiltonian(MultiOperator):
     def evolve_wavefunction(self, initial_wavefunction: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
         """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) applied by apply_to_wavefunction()."""
         assert(self.size == len(initial_wavefunction))
-        return solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.apply_to_wavefunction, **kwargs)
+        return solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply_interaction=self.apply_to_wavefunction, **kwargs)

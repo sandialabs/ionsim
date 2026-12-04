@@ -71,18 +71,18 @@ def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | Non
         return result.toarray()
 
 def solve_time_evolution_equation(interaction_function: Callable, initial_state_vector: Vector, duration: float,
-    time_evals: Vector | None = None, ode_solver: str = 'odeintz', apply: Callable | None = None, **kwargs):
+    time_evals: Vector | None = None, ode_solver: str = 'odeintz', apply_interaction: Callable | None = None, **kwargs):
     """Solve the time-dependent Schrodinger equation or the vectorized Lindblad master equation, dy/dt = -i A(t) y.
         - interaction_function(t) returns the matrix A(t).
-        - apply(y, t), if given, returns A(t) y without forming A(t), and the solvers use it for the right-hand side. zvode still
+        - apply_interaction(y, t), if given, returns A(t) y without forming A(t), and the solvers use it for the right-hand side. zvode still
             uses A(t) for its Jacobian.
     """
     if ode_solver == 'odeintz':
-        return OdeIntz(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+        return OdeIntz(interaction_function, initial_state_vector, duration, time_evals, apply_interaction=apply_interaction, **kwargs).solve()
     elif ode_solver == 'solve_ivp':
-        return SolveIvp(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+        return SolveIvp(interaction_function, initial_state_vector, duration, time_evals, apply_interaction=apply_interaction, **kwargs).solve()
     elif ode_solver == 'zvode':
-        return ZVODE(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+        return ZVODE(interaction_function, initial_state_vector, duration, time_evals, apply_interaction=apply_interaction, **kwargs).solve()
     else:
         raise IonSimError(f'ODE solver {ode_solver} is not implemented.')
 
@@ -94,13 +94,16 @@ class OdeSolver(ABC):
     initial_vector: Vector
     duration: float
     time_evals: Vector | None
-    apply: Callable | None = field(default=None, kw_only=True)
+    apply_interaction: Callable | None = field(default=None, kw_only=True)
 
-    def apply_interaction(self, y: Vector, t: float) -> Vector:
-        """A(t) y, by apply(y, t) when given, and otherwise by the matrix A(t)."""
-        if self.apply is None:
-            return self.interaction_function(t).dot(y)
-        return self.apply(y, t)
+    def __post_init__(self):
+        # Default to the matrix-vector product, so the solvers can always call self.apply_interaction(y, t).
+        if self.apply_interaction is None:
+            object.__setattr__(self, 'apply_interaction', self._apply_interaction_matrix)
+
+    def _apply_interaction_matrix(self, y: Vector, t: float) -> Vector:
+        """A(t) y, by forming the matrix A(t)."""
+        return self.interaction_function(t).dot(y)
 
     @abstractmethod
     def solve(self):
