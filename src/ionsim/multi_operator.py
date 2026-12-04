@@ -79,8 +79,7 @@ class MultiOperator():
         return energy_shift_ops
 
     def get_matrix(self, t: float) -> AnyMatrix:
-        """ The (dense or sparse) matrix of the operator at time t, built from the stored entries of its terms on each call. To apply
-            the operator to a vector, e.g. at every step of a solver, apply_to_wavefunction() avoids forming the matrix. """
+        """ Builds the (dense or sparse) matrix of the operator at time t from the stored entries of its terms on each call. """
         entries = self.coo_entries
         matrix = csr_matrix((self._entry_values(t), (entries.rows, entries.columns)), shape=(self.size, self.size))
         return matrix if self.sparse else matrix.toarray()

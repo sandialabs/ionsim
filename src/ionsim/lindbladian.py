@@ -405,13 +405,12 @@ class Lindbladian:
         return lindbladian_function
     
     def get_matrix(self, t):
-        """ Build the N^2 x N^2 Lindbladian matrix at time t from Kronecker products. Each call builds it anew: it suits a matrix
-            exponential, and to apply the Lindbladian at every step of a solver, apply_to_supervector() avoids forming the matrix. """
+        """ Builds the N^2 x N^2 Lindbladian matrix at time t from Kronecker products. """
         return self.build_matrix_function(t)
 
     def apply_to_supervector(self, supervector: Vector, t: float) -> Vector:
-        """ Apply the Lindbladian at time t to a supervector without building its N^2 x N^2 matrix, i.e., by applying H and each L_k
-            to the columns of rho with apply_to_wavefunction():
+        """ Apply the Lindbladian at time t to a supervector i.e., by applying H and each L_k to 
+            the columns of rho with apply_to_wavefunction():
                 L(t) rho = -i (H(t) rho - rho H(t)^dagger) + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } )
         """
         rho = self.basis.compute_density_matrix_from_supervector(supervector)
