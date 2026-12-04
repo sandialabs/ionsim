@@ -9,15 +9,28 @@
 
 import numpy as np
 from dataclasses import dataclass
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, coo_matrix
 from functools import cached_property
-from typing import Callable
 
 from ionsim.basis import StandardBasis
 from ionsim.operators import Operator, Coupling, EnergyShift, GeneralOperator, EnergyShiftOperator, CouplingOperator
 from ionsim.custom_types import Vector, Matrix, SparseMatrix, AnyMatrix
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import SMALLEST_ENERGY_SCALE
+
+@dataclass(frozen=True, eq=False)
+class CooEntries:
+    """ The stored entries of the terms of an operator, in coordinate (COO) form. Entry k sits at (rows[k], columns[k]) and has
+        strength strengths[k], oscillation rate rates[k] and term index term_indices[k]. The 0/1 matrices sum_into_rows and
+        sum_into_columns add the entries into their rows and into their columns.
+    """
+    rows: Vector
+    columns: Vector
+    strengths: Vector
+    rates: Vector
+    term_indices: Vector
+    sum_into_rows: csr_matrix
+    sum_into_columns: csr_matrix
 
 @dataclass(frozen=True, eq=False)
 class MultiOperator():
@@ -66,8 +79,10 @@ class MultiOperator():
         return energy_shift_ops
 
     def get_matrix(self, t: float) -> AnyMatrix:
-        """ A function of time that returns the matrix representation of the operator. """ 
-        return self.build_matrix_function(t) * self.prefactor
+        """ Builds the (dense or sparse) matrix of the operator at time t from the stored entries of its terms on each call. """
+        entries = self.coo_entries
+        matrix = csr_matrix((self._entry_values(t), (entries.rows, entries.columns)), shape=(self.size, self.size))
+        return matrix if self.sparse else matrix.toarray()
 
     def _frame_shifted_coupling_matrix_and_rate_from_operator(self, operator: CouplingOperator | GeneralOperator):
         """Extracts the offdiagonal (coupling/interaction) matrix and oscillation rate matrix from an operator 
@@ -119,14 +134,15 @@ class MultiOperator():
 
     # ---- Evaluation of the operator sum as stored ----
     @cached_property
-    def build_matrix_function(self) -> Callable:
-        """ Function of time returning (dense or sparse) matrix as an operator sum: sum_k O_k(t), the operators of this composite in its rotating frame. 
+    def terms(self) -> list[tuple]:
+        """ Builds the operator as a sum of terms sum_k f_k(t) matrix_k o exp(-1j rate_k t), as a list of (matrix_k, rate_k, f_k), with
+            sparse matrices, rate_k None for an energy shift, and f_k None when unmodulated.
 
             Every operator is used as stored, (with no Hermitian conjugate added; pass C and adjoint(C) directly to construct Hermitian operator). 
                 energy shifts: static diagonal * f(t).
                 couplings: C * exp(-1j rate t) * f(t).
         """
-        diagonal_terms, coupling_terms = [], []   # (matrix, f), (matrix, rate, f)
+        terms = []
         for operator in self.operators:
             parts = [operator]
             if isinstance(operator, GeneralOperator):
@@ -134,35 +150,47 @@ class MultiOperator():
                                            operator.coupling_operator_contribution if operator.couplings else None) if part is not None]
             for part in parts:
                 if isinstance(part, EnergyShiftOperator):
-                    diagonal_terms.append((csr_matrix(part.static_matrix, dtype=complex), part.modulation_function))
+                    terms.append((csr_matrix(part.static_matrix, dtype=complex), None, part.modulation_function))
                 elif isinstance(part, CouplingOperator):
                     matrix, rate = self._frame_shifted_coupling_matrix_and_rate_from_operator(part)
-                    coupling_terms.append((csr_matrix(matrix, dtype=complex), csr_matrix(rate), part.modulation_function))
+                    terms.append((csr_matrix(matrix, dtype=complex), csr_matrix(rate), part.modulation_function))
                 else:
                     raise IonSimError(f"Unsupported operator type {type(part).__name__} in {type(self).__name__}.")
+        return terms
 
-        if not self.sparse:
-            diagonal_terms = [(matrix.toarray(), f) for matrix, f in diagonal_terms]
-            coupling_terms = [(matrix.toarray(), rate.toarray(), f) for matrix, rate, f in coupling_terms]
+    @cached_property
+    def coo_entries(self) -> CooEntries:
+        """ The stored entries of the terms, as CooEntries. """
+        # The empty first entry fixes the types, and leaves an operator with no terms as the zero operator.
+        entries = [(np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros(0, dtype=complex), np.zeros(0), np.zeros(0, dtype=int))]
+        for k, (matrix, rate, _) in enumerate(self.terms):
+            coo = coo_matrix(matrix)
+            rates = np.zeros(coo.nnz) if rate is None else np.asarray(rate[coo.row, coo.col]).ravel()
+            entries.append((coo.row, coo.col, coo.data, rates, np.full(coo.nnz, k)))
+        rows, columns, strengths, rates, term_indices = [np.concatenate(column) for column in zip(*entries)]
 
-        def _operator_sum_function(t: float):
-            if self.sparse:
-                total = csr_matrix((self.size, self.size), dtype=complex)
-            else:
-                total = np.zeros((self.size, self.size), dtype=complex)
-            for matrix, f in diagonal_terms:
-                total = total + (matrix if f is None else matrix * f(t))
-            for matrix, rate, f in coupling_terms:
-                if self.sparse:
-                    term = matrix + matrix.multiply(rate.multiply(-1j * t).expm1())   # matrix * exp(-1j rate t), sparsity kept
-                else:
-                    term = matrix * np.exp(-1j * rate * t)
-                if f is not None:
-                    term = term * f(t)
-                total = total + term
-            return total
+        def scatter(targets: np.ndarray) -> csr_matrix:
+            """ The 0/1 matrix of shape (size, number of entries) that adds entry k into targets[k]. """
+            return csr_matrix((np.ones(len(targets)), (targets, np.arange(len(targets)))), shape=(self.size, len(targets)))
+        return CooEntries(rows, columns, strengths, rates, term_indices, scatter(rows), scatter(columns))
 
-        return _operator_sum_function
+    def _entry_values(self, t: float) -> Vector:
+        """ The values of the stored entries at time t: prefactor * strength * exp(-1j rate t) * f(t), with f the modulation of the term. """
+        entries = self.coo_entries
+        coefficients = np.array([1. if f is None else f(t) for _, _, f in self.terms])
+        return self.prefactor * entries.strengths * np.exp(-1j * entries.rates * t) * coefficients[entries.term_indices]
+
+    def apply_to_wavefunction(self, wavefunction: Vector, t: float, adjoint: bool = False) -> Vector:
+        """ Apply the operator at time t, or its Hermitian conjugate, to a wavefunction or to each column of a matrix, through the
+            stored entries of its terms: each entry adds value * wavefunction[column] to its row (for the Hermitian conjugate,
+            conj(value) * wavefunction[row] to its column). 
+        """
+        entries = self.coo_entries
+        values = self._entry_values(t)
+        # The transposes let each value scale a whole row of wavefunction[...] when it is a matrix.
+        if adjoint:
+            return entries.sum_into_columns @ (values.conj() * wavefunction[entries.rows].T).T
+        return entries.sum_into_rows @ (values * wavefunction[entries.columns].T).T
 
 
 def to_MultiOperator(input_operator: Operator, rotating_frame_energies: list[float] | None=None, sparse: bool=False):
