@@ -187,7 +187,6 @@ class Basis(ABC):
             return self.compute_superoperator_from_unitary_operator(unitary_operator_function(*args, **kwargs))
         return wrapper
 
-    # TODO: change name to array since it works for vectors too. We use it for both row and columns vectors.
     def enlarge_matrix(self, matrix: Matrix, target_dofs: Sequence[DegreeOfFreedom]):
         """ Enlarge a matrix acting on some degrees of freedom to act on all degrees of freedom in the basis.
 
