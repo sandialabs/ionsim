@@ -73,7 +73,7 @@ class QiskitIntegrationTester(unittest.TestCase):
         circ0 = tp.build()
         fidelity0 = circ0.compute_process_fidelity(Gate.from_unitary(self.basis, Unitary.X, [self.spin_a]).process_matrix)
 
-        def sqrtx_unitary(qubits, params, basis, noise):
+        def sqrtx_unitary(qubits, params, basis, noise, context):
             dofs = [basis.degrees_of_freedom[i] for i in qubits]
             return Gate.from_unitary(basis, Unitary.sqrtX, dofs)
 
@@ -106,7 +106,7 @@ class QiskitIntegrationTester(unittest.TestCase):
         qc.sx(0)
         qc.r(theta=np.pi/2, phi=0, qubit=0)
 
-        def unknown_gate(qubits, params, basis, noise):
+        def unknown_gate(qubits, params, basis, noise, context):
             dofs = [basis.degrees_of_freedom[i] for i in qubits]
             return Gate.from_unitary(basis, Unitary.I, dofs)
 
