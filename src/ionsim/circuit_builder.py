@@ -48,7 +48,8 @@ class CircuitBuilderBase:
             name, qubits, params = gate_tuple
             name, params = self._resolve_alias(name, params)
             gate_func = self._resolve_gate_function(name)
-            return gate_func(qubits, params, self._basis, self._gate_noise.get(name))
+            context = None
+            return gate_func(qubits, params, self._basis, self._gate_noise.get(name), context)
 
         gates = [make_gate(gate_tuple) for gate_tuple in self._gates]
         return Circuit.from_gates(gates, self._circuit_noise)
@@ -186,7 +187,7 @@ class GateFromUnitary:
     def __init__(self, unitary):
         self.unitary = unitary
 
-    def __call__(self, qubits, params, basis, noise):
+    def __call__(self, qubits, params, basis, noise, context):
         target_dofs = [basis.degrees_of_freedom[i] for i in qubits]
         return Gate.from_unitary(basis, self.unitary, target_dofs)
 
@@ -196,6 +197,6 @@ class GateFromUnitaryFunction:
     def __init__(self, unitary):
         self.unitary = unitary
 
-    def __call__(self, qubits, params, basis, noise):
+    def __call__(self, qubits, params, basis, noise, context):
         dofs = [basis.degrees_of_freedom[i] for i in qubits]
         return Gate.from_unitary_function(basis, self.unitary, params, dofs, noise)
