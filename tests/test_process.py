@@ -158,7 +158,7 @@ class TestProcess(unittest.TestCase):
         # Process fidelity 
         X_pi16_ref = Unitary.R(0., theta) 
 
-        X_pi16_ref = Gate.from_unitary(reduced_basis, X_pi16_ref, [self.spin_c])
+        X_pi16_ref = Gate.from_unitary(reduced_basis, X_pi16_ref, reduced_basis.degrees_of_freedom)
 
         process_fidelity = X_pi16_Raman_gate.compute_process_fidelity(X_pi16_ref.process_matrix)
         self.assertAlmostEqual(process_fidelity, 0.999998720951, places=8)
