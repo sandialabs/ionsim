@@ -94,9 +94,20 @@ class Operator(ABC):
     modulation_function: Callable | None=None
 
     def __post_init__(self):
-        # Checks that all elements have non-zero strength compared to the smallest energy scale  
+        # Checks that all elements have non-zero strength compared to the smallest energy scale
         if any(np.abs(element.strength) < SMALLEST_ENERGY_SCALE for element in self.elements):
             raise IonSimError("Invalid matrix element. Element must contain a non-zero strength value.")
+        self._check_for_duplicate_elements()
+
+    def _check_for_duplicate_elements(self):
+        """ Each (row_state, column_state) position may hold at most one element. States compare by identity, as in basis lookups. """
+        seen = set()
+        for element in self.elements:
+            position = (element.row_state, element.column_state)
+            if position in seen:
+                raise IonSimError(f'{type(self).__name__} has more than one element at row state {element.row_state.name} and '
+                                  f'column state {element.column_state.name}; combine them into one element.')
+            seen.add(position)
 
     @classmethod
     @abstractmethod
