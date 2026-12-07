@@ -81,7 +81,7 @@ class MultiOperator():
     def get_matrix(self, t: float) -> AnyMatrix:
         """ Builds the (dense or sparse) matrix of the operator at time t from the stored entries of its terms on each call. """
         entries = self.coo_entries
-        matrix = csr_matrix((self._entry_values(t), (entries.rows, entries.columns)), shape=(self.size, self.size))
+        matrix = csr_matrix((self._evaluate_entries(t), (entries.rows, entries.columns)), shape=(self.size, self.size))
         return matrix if self.sparse else matrix.toarray()
 
     def _frame_shifted_coupling_matrix_and_rate_from_operator(self, operator: CouplingOperator | GeneralOperator):
@@ -174,23 +174,35 @@ class MultiOperator():
             return csr_matrix((np.ones(len(targets)), (targets, np.arange(len(targets)))), shape=(self.size, len(targets)))
         return CooEntries(rows, columns, strengths, rates, term_indices, scatter(rows), scatter(columns))
 
-    def _entry_values(self, t: float) -> Vector:
+    def _evaluate_entries(self, t: float) -> Vector:
         """ The values of the stored entries at time t: prefactor * strength * exp(-1j rate t) * f(t), with f the modulation of the term. """
         entries = self.coo_entries
         coefficients = np.array([1. if f is None else f(t) for _, _, f in self.terms])
         return self.prefactor * entries.strengths * np.exp(-1j * entries.rates * t) * coefficients[entries.term_indices]
 
-    def apply_to_wavefunction(self, wavefunction: Vector, t: float, adjoint: bool = False) -> Vector:
-        """ Apply the operator at time t, or its Hermitian conjugate, to a wavefunction or to each column of a matrix, through the
-            stored entries of its terms: each entry adds value * wavefunction[column] to its row (for the Hermitian conjugate,
-            conj(value) * wavefunction[row] to its column). 
+    def apply(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
+        """ O(t) X, or O(t)^dagger X if adjoint, through the stored entries of the terms, for X a vector or a matrix whose first
+            axis is the basis index. Each entry (i, j, value) of O adds value * X[j] to row i of O X (for O^dagger X,
+            conj(value) * X[i] to row j).
         """
         entries = self.coo_entries
-        values = self._entry_values(t)
-        # The transposes let each value scale a whole row of wavefunction[...] when it is a matrix.
+        values = self._evaluate_entries(t)
+        # X[idx] picks rows of X (or elements of a vector); the transposes let each value scale a whole row of X.
         if adjoint:
-            return entries.sum_into_columns @ (values.conj() * wavefunction[entries.rows].T).T
-        return entries.sum_into_rows @ (values * wavefunction[entries.columns].T).T
+            return entries.sum_into_columns @ (values.conj() * X[entries.rows].T).T
+        return entries.sum_into_rows @ (values * X[entries.columns].T).T
+
+    def apply_from_right(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
+        """ X O(t), or X O(t)^dagger if adjoint, through the stored entries of the terms, for X a vector (treated as a row
+            vector) or a matrix whose last axis is the basis index. Each entry (i, j, value) of O adds value * X[:, i] to
+            column j of X O (for X O^dagger, conj(value) * X[:, j] to column i).
+        """
+        entries = self.coo_entries
+        values = self._evaluate_entries(t)
+        # X[..., idx] picks columns of X (or elements of a vector); the transposes let the scatter matrices sum them into columns.
+        if adjoint:
+            return (entries.sum_into_rows @ (values.conj() * X[..., entries.columns]).T).T
+        return (entries.sum_into_columns @ (values * X[..., entries.rows]).T).T
 
 
 def to_MultiOperator(input_operator: Operator, rotating_frame_energies: list[float] | None=None, sparse: bool=False):

@@ -69,8 +69,8 @@ class TestHamiltonian(unittest.TestCase):
                         if i == 0:  # no couplings: H(t) = prefactor (diag(E_s + frame energy_s) + f(t) S), from the definition
                             H0 = np.diag([state.energy + frame for state, frame in zip(self.basis.states, frame_energies)])
                             assert_array_close(H, 0.7 * (H0 + mod(t) * shift.static_matrix), rtol=1e-12, atol=1e-8)
-                        assert_array_close(hamiltonian.apply_to_wavefunction(wavefunction, t), H @ wavefunction, rtol=1e-12, atol=1e-8)
-                        assert_array_close(hamiltonian.apply_to_wavefunction(matrix, t), H @ matrix, rtol=1e-12, atol=1e-8)
+                        assert_array_close(hamiltonian.apply(wavefunction, t), H @ wavefunction, rtol=1e-12, atol=1e-8)
+                        assert_array_close(hamiltonian.apply(matrix, t), H @ matrix, rtol=1e-12, atol=1e-8)
 
     def test_evolve_wavefunction(self):
         """Test the evolution of a wavefunction."""

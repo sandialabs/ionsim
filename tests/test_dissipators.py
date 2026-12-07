@@ -316,8 +316,8 @@ class TestDissipators(unittest.TestCase):
                     np.testing.assert_allclose(lindbladian.apply_to_supervector(supervector, t), lindbladian.get_matrix(t) @ supervector, rtol=1e-12, atol=1e-8)
 
     def test_multi_operator_action_matches_matrix(self):
-        ''' Test that applying a composite operator, or its Hermitian conjugate, to a wavefunction or to the columns of a matrix equals
-        multiplying by its matrix, for a time-dependent coupling, a modulated energy shift and a complex prefactor.'''
+        ''' Test that applying a composite operator, or its Hermitian conjugate, to a vector or a matrix from the left or from the right
+        equals multiplying by its matrix, for a time-dependent coupling, a modulated energy shift and a complex prefactor.'''
         qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
         basis = StandardBasis([qubit])
         frame_energies = [-state.energy for state in basis.states]
@@ -332,8 +332,10 @@ class TestDissipators(unittest.TestCase):
                 O = operator.get_matrix(t)
                 for x in [wavefunction, matrix]:
                     with self.subTest(sparse=sparse, t=t, ndim=x.ndim):
-                        np.testing.assert_allclose(operator.apply_to_wavefunction(x, t), O @ x, rtol=1e-12, atol=1e-8)
-                        np.testing.assert_allclose(operator.apply_to_wavefunction(x, t, adjoint=True), O.conj().T @ x, rtol=1e-12, atol=1e-8)
+                        np.testing.assert_allclose(operator.apply(x, t), O @ x, rtol=1e-12, atol=1e-8)
+                        np.testing.assert_allclose(operator.apply(x, t, adjoint=True), O.conj().T @ x, rtol=1e-12, atol=1e-8)
+                        np.testing.assert_allclose(operator.apply_from_right(x, t), x @ O, rtol=1e-12, atol=1e-8)
+                        np.testing.assert_allclose(operator.apply_from_right(x, t, adjoint=True), x @ O.conj().T, rtol=1e-12, atol=1e-8)
 
     def test_multi_operator_with_no_terms_is_zero(self):
         ''' Test that a MultiOperator with no operators is the zero operator when applied as well as built.'''
@@ -341,7 +343,7 @@ class TestDissipators(unittest.TestCase):
         basis = StandardBasis([qubit])
         operator = MultiOperator(basis, [], [-state.energy for state in basis.states], sparse=False)
         for x in [np.ones(2), np.ones((2, 2))]:
-            np.testing.assert_array_equal(operator.apply_to_wavefunction(x, 0.), operator.get_matrix(0.) @ x)
+            np.testing.assert_array_equal(operator.apply(x, 0.), operator.get_matrix(0.) @ x)
 
 
 if __name__ == '__main__':

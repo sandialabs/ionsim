@@ -409,29 +409,19 @@ class Lindbladian:
         return self.build_matrix_function(t)
 
     def apply_to_supervector(self, supervector: Vector, t: float) -> Vector:
-        """ Apply the Lindbladian at time t to a supervector i.e., by applying H and each L_k to 
-            the columns of rho with apply_to_wavefunction():
+        """ Apply the Lindbladian at time t to a supervector i.e., by applying H and each L_k to rho from the left with apply() and
+            from the right with apply_from_right():
                 L(t) rho = -i (H(t) rho - rho H(t)^dagger) + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } )
         """
         rho = self.basis.compute_density_matrix_from_supervector(supervector)
-
-        def right_multiply(X: Matrix, O) -> Matrix:
-            """ X O, using X O = (O^dagger X^dagger)^dagger. """
-            return O.apply_to_wavefunction(X.conj().T, t, adjoint=True).conj().T
-
-        def right_multiply_by_dagger(X: Matrix, O) -> Matrix:
-            """ X O^dagger, using X O^dagger = (O X^dagger)^dagger. """
-            return O.apply_to_wavefunction(X.conj().T, t).conj().T
-
         result = np.zeros(rho.shape, dtype=complex)
         if self.hamiltonian:
             H = self.hamiltonian
-            result += -1j * (H.apply_to_wavefunction(rho, t) - right_multiply_by_dagger(rho, H))
+            result += -1j * (H.apply(rho, t) - H.apply_from_right(rho, t, adjoint=True))
         if self.dissipator:
             for L in self.dissipator.lindblad_operators:
-                rho_Ldagger = right_multiply_by_dagger(rho, L)
-                result += L.apply_to_wavefunction(rho_Ldagger, t) - 0.5 * (
-                    L.apply_to_wavefunction(L.apply_to_wavefunction(rho, t), t, adjoint=True) + right_multiply(rho_Ldagger, L))
+                rho_Ldagger = L.apply_from_right(rho, t, adjoint=True)
+                result += L.apply(rho_Ldagger, t) - 0.5 * (L.apply(L.apply(rho, t), t, adjoint=True) + L.apply_from_right(rho_Ldagger, t))
         return self.basis.compute_supervector_from_density_matrix(result)
 
     def evolve_supervector(self, initial_supervector: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
