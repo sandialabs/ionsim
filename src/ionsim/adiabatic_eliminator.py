@@ -89,14 +89,13 @@ class AdiabaticEliminator:
 
         # 1. Parse inputs
         self._full_hamiltonian = full_hamiltonian
-        self._levels_to_eliminate = list(levels_to_eliminate)
         self._full_dissipator = full_dissipator
         self._validity_threshold = validity_threshold
         self._time_average_oscillating_shifts = None if time_average_oscillating_shifts is None else bool(time_average_oscillating_shifts)
         self._rwa_rate_cutoff = rwa_rate_cutoff
 
         # 2. Split the basis into kept states P (in reduced-basis order) and eliminated states Q, and build the reduced basis
-        self._P, self._Q, self._reduced_basis = self._partition_basis(full_hamiltonian.basis, self._levels_to_eliminate)
+        self._P, self._Q, self._reduced_basis = self._partition_basis(full_hamiltonian.basis, list(levels_to_eliminate))
         self._full_to_reduced_basis_index_map = {p: a for a, p in enumerate(self._P)}
 
         # 3. Determine frequency resolution: rates closer than it are treated as equal
@@ -121,16 +120,11 @@ class AdiabaticEliminator:
          self._max_secular_ratio) = self._build_effective_dissipator(
             full_dissipator, lindblad_channels, unchanged_lindblad, couplings_with_denominators)
 
-    ### Inputs 
+    ### Full model and frequency resolution
     @property
     def full_hamiltonian(self) -> Hamiltonian:
         """ The full Hamiltonian. """
         return self._full_hamiltonian
-
-    @property
-    def levels_to_eliminate(self) -> list[EnergyLevel]:
-        """ The levels requested for elimination. """
-        return list(self._levels_to_eliminate)
 
     @property
     def full_dissipator(self) -> Dissipator | None:
@@ -138,26 +132,11 @@ class AdiabaticEliminator:
         return self._full_dissipator
 
     @property
-    def validity_threshold(self) -> float:
-        """ See __init__. """
-        return self._validity_threshold
-
-    @property
-    def time_average_oscillating_shifts(self) -> bool | None:
-        """ See __init__. """
-        return self._time_average_oscillating_shifts
-
-    @property
     def frequency_resolution(self) -> float:
         """ Frequency resolution (rad/s): frequencies (rates) closer than this are treated as equal, which absorbs the
             floating-point error of rates built from optical-scale numbers. It is config.RELATIVE_FREQUENCY_RESOLUTION
             times the largest frequency of the problem. """
         return self._frequency_resolution
-
-    @property
-    def rwa_rate_cutoff(self) -> float | None:
-        """ See __init__. """
-        return self._rwa_rate_cutoff
 
     ### Results 
     @property
@@ -635,7 +614,6 @@ def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, r
     return GeneralOperator(reduced_basis, elements)
 
 
-def _cosine(rate: float, phase: float):
     """ cos(rate t - phase), so that 2|a| cos(rate t - arg a) = a e^{-i rate t} + c.c. """
     def modulation(t: float) -> float:
         return np.cos(rate * t - phase)

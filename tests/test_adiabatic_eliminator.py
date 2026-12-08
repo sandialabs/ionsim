@@ -214,20 +214,17 @@ class TestLambdaSystem(unittest.TestCase):
         self.assertGreater(unresolved.max_secular_ratio, 0.1)
 
     def test_interface(self):
-        """ Inputs are kept and results are read-only. Kept states are accepted as reduced-basis states, full-basis states
+        """ The full model is kept and results are read-only. Kept states are accepted as reduced-basis states, full-basis states
             or indices, e.g. for the differential light shift of the clock states,
             Re |Omega2|^2 / (4 (Delta + delta + i Gamma/2)) - Re |Omega1|^2 / (4 (Delta + i Gamma/2)). """
         H, D = self.hamiltonian(self.frame), self.dissipator(self.frame)
         effective_model = AdiabaticEliminator(H, [self.e], D, validity_threshold=0.05)
         self.assertIs(effective_model.full_hamiltonian, H)
         self.assertIs(effective_model.full_dissipator, D)
-        self.assertEqual([level.name for level in effective_model.levels_to_eliminate], [self.e.name])
-        self.assertEqual(effective_model.validity_threshold, 0.05)
-        self.assertIsNone(effective_model.time_average_oscillating_shifts)
         # numerical frequency resolution: config.RELATIVE_FREQUENCY_RESOLUTION times the largest (optical, ~5e15 rad/s) frequency
         self.assertTrue(1. < effective_model.frequency_resolution < 1e3, effective_model.frequency_resolution)
         for name in ('effective_hamiltonian', 'effective_dissipator', 'light_shifts', 'full_hamiltonian', 'full_dissipator',
-                     'frequency_resolution', 'time_average_oscillating_shifts'):
+                     'frequency_resolution'):
             with self.assertRaises(AttributeError):
                 setattr(effective_model, name, None)
         with self.assertRaises(ValueError):
