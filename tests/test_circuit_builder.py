@@ -45,6 +45,23 @@ class TestCircuitBuilder(unittest.TestCase):
                 act_gate = circuit.gates[0]
                 np.testing.assert_almost_equal(exp_gate.process_matrix, act_gate.process_matrix)
 
+    def test_two_qubit_gates_in_larger_register(self):
+        """Two-qubit gates on non-adjacent qubits of a 3-qubit register, in reversed order."""
+        spins = [AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+                 for _ in range(3)]
+        basis = StandardBasis(spins)
+        params = {'phi': 0.3, 'theta': np.pi/2}
+        cases = [
+            ('MS', params, Gate.from_unitary_function(basis, Unitary.MS, params, [spins[2], spins[0]])),
+            ('CNOT', {}, Gate.from_unitary(basis, Unitary.CNOT, [spins[2], spins[0]])),
+        ]
+        for name, gate_params, exp_gate in cases:
+            with self.subTest(gate=name):
+                builder = CircuitBuilder()
+                builder.set_basis(basis)
+                getattr(builder, name)([2, 0], **gate_params)
+                np.testing.assert_almost_equal(builder.build().gates[0].process_matrix, exp_gate.process_matrix)
+
     def test_unknown_gate(self):
         """Test the error message thrown when an unknown gate is used."""
         gate_name = 'bad_unimplemented_gate'
@@ -61,7 +78,7 @@ class TestCircuitBuilder(unittest.TestCase):
 
         unitary = 2**-0.5 * np.array([[1, 1], [1, 1]])
 
-        def custom_gate(qubits, params, basis, noise):
+        def custom_gate(qubits, params, basis, noise, context):
             dofs = [basis.degrees_of_freedom[i] for i in qubits]
             return Gate.from_unitary(basis, unitary, dofs)
 

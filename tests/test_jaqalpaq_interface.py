@@ -147,7 +147,7 @@ class JaqalpaqIntegrationTester(unittest.TestCase):
                 q = Q.register(2)
                 Q.Unknown(q[0])
 
-        def unknown(qubits, params, basis, noise):
+        def unknown(qubits, params, basis, noise, context):
             unitary = np.eye(2**len(qubits))
             target_dofs = [basis.degrees_of_freedom[i] for i in qubits]
             return Gate.from_unitary(basis, unitary, target_dofs)
