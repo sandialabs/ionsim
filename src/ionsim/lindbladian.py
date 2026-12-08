@@ -71,6 +71,11 @@ class Dissipator:
     def size(self):
         return len(self.basis.states)
 
+    @property
+    def is_time_independent(self) -> bool:
+        """ True when every Lindblad operator is time independent up to a global phase (which cancels in D(t) rho). """
+        return all(lindblad_operator.is_time_independent_up_to_phase for lindblad_operator in self.lindblad_operators)
+
 
     @cached_property
     def lindblad_operators(self) -> list[MultiOperator]:
@@ -373,6 +378,11 @@ class Lindbladian:
     def basis(self) -> StandardBasis:
         """ The basis of the Hamiltonian and the dissipator, which __post_init__ checks to be the same. """
         return (self.hamiltonian or self.dissipator).basis
+
+    @property
+    def is_time_independent(self) -> bool:
+        """ True when the Hamiltonian and the dissipator are both time independent, so that L(t) = L(0) for all t. """
+        return all(part.is_time_independent for part in (self.hamiltonian, self.dissipator) if part is not None)
 
     @property
     def size(self):

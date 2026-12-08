@@ -83,6 +83,34 @@ class TestState(unittest.TestCase):
         )
         assert_array_close(state.wavefunction, np.kron(np.kron(spin_psi, mode_psi), mode_b_psi))
 
+    def test_density_matrix_with_new_components(self):
+        """Test adding new-DoF density matrices in the middle of the basis, for one and for several DoFs at once."""
+        spin_rho = np.array([[0.36, 0.48j], [-0.48j, 0.64]])
+        other_spin_op = np.array([[0., 1.], [0., 0.]])  # |0><1|; the current density matrix need not be Hermitian
+        mode_rho = np.diag(np.linspace(1., 2., len(self.mode.energy_levels))).astype(complex); mode_rho[0, 1], mode_rho[1, 0] = 0.5j, -0.5j
+        basis = StandardBasis([self.atomic_structure_a, self.mode, self.atomic_structure_b])
+        expected = np.kron(np.kron(spin_rho, mode_rho), other_spin_op)
+
+        state = State.from_density_matrix_with_new_components(basis, np.kron(spin_rho, other_spin_op), {self.mode: mode_rho})
+        assert_array_close(state.density_matrix, expected)
+
+        # Several new dofs; the dict order does not need to match the basis ordering.
+        state = State.from_density_matrix_with_new_components(basis, other_spin_op, {self.mode: mode_rho, self.atomic_structure_a: spin_rho})
+        assert_array_close(state.density_matrix, expected)
+
+        # A new dof first in the basis: the DoFs are permuted by a 3-cycle (mode, b, a) -> (a, mode, b), not by a swap.
+        state = State.from_density_matrix_with_new_components(basis, np.kron(mode_rho, other_spin_op), {self.atomic_structure_a: spin_rho})
+        assert_array_close(state.density_matrix, expected)
+
+        with self.assertRaises(IonSimError):  # no new dofs
+            State.from_density_matrix_with_new_components(basis, other_spin_op, {})
+        with self.assertRaises(IonSimError):  # dof not in basis
+            State.from_density_matrix_with_new_components(basis, np.kron(spin_rho, other_spin_op), {self.mode2: np.eye(12)})
+        with self.assertRaises(IonSimError):  # component has the wrong shape for its dof
+            State.from_density_matrix_with_new_components(basis, np.kron(spin_rho, other_spin_op), {self.mode: mode_rho[:-1, :-1]})
+        with self.assertRaises(IonSimError):  # current density matrix has the wrong shape
+            State.from_density_matrix_with_new_components(basis, spin_rho, {self.mode: mode_rho})
+
     def test_trace_out_degree_of_freedom(self):
         """Test tracing out each DoF, including one in the middle of the basis, against a dense sum of projectors."""
         basis = StandardBasis([self.atomic_structure_a, self.mode, self.atomic_structure_b])

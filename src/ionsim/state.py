@@ -10,6 +10,7 @@
 import numpy as np
 from numpy.fft import ifft, fft, fft2, fftshift, ifftshift 
 from dataclasses import dataclass, replace
+from functools import reduce
 from icecream import ic
 
 from ionsim.energy_level import EnergyEigenstate
@@ -43,10 +44,7 @@ class State:
             return None 
 
         # Trace out atomic structure DOFs to obtain a purely motional state  
-        state = self
-        for dof in self.basis.atomic_structure_dofs:
-            state = state.trace_out_degree_of_freedom(dof)
-        return state 
+        return self.trace_out_degrees_of_freedom(self.basis.atomic_structure_dofs)
 
     @classmethod
     def from_coefficients(cls, basis: Basis, coefficients: list[float]): 
@@ -134,6 +132,19 @@ class State:
 
         density_matrix = basis.compute_density_matrix_from_wavefunction(wavefunction)
         return cls(basis, density_matrix, wavefunction)
+
+    @classmethod
+    def from_density_matrix_with_new_components(cls, basis: Basis, current_density_matrix: Matrix, new_components: dict[DegreeOfFreedom, Matrix]):
+        """ Build a state from a density matrix while adding density matrices on new degrees of freedom.
+            Same conventions as from_wavefunction_with_new_components(). The current density matrix need not be
+            Hermitian, e.g. |i><j| when a process matrix is built one column at a time.
+        """
+        if len(new_components) == 0:
+            raise IonSimError('At least one new degree of freedom must be specified.')
+        # The Kronecker product orders the DOFs (current dofs..., new dofs...), and enlarge_matrix() permutes them into the basis ordering.
+        current_dofs = [dof for dof in basis.degrees_of_freedom if all(dof is not new_dof for new_dof in new_components)]
+        product = reduce(np.kron, new_components.values(), np.asarray(current_density_matrix))
+        return cls(basis, basis.enlarge_matrix(product, current_dofs + list(new_components)))
 
     @classmethod
     def from_state(cls, basis: Basis, state: 'State'):
@@ -315,6 +326,14 @@ class State:
         density_matrix = self.compute_density_matrix_traced_over_degree_of_freedom(degree_of_freedom)
         basis = StandardBasis([dof for dof in self.basis.degrees_of_freedom if dof is not degree_of_freedom])
         return State.from_density_matrix(basis, density_matrix)
+
+    def trace_out_degrees_of_freedom(self, degrees_of_freedom: list[DegreeOfFreedom]):
+        """Trace out several degrees of freedom in the basis, one at a time, and return a new state in a new basis. The counterpart of
+            from_density_matrix_with_new_components(), which adjoins several degrees of freedom at once."""
+        state = self
+        for dof in degrees_of_freedom:
+            state = state.trace_out_degree_of_freedom(dof)
+        return state
 
     def compute_coherent_displacements(self, motional_dof: DegreeOfFreedom):
         """Compute the coherent displacement (expectation value of the lowering operator) for each angular momentum state."""
