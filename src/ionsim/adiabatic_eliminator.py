@@ -288,10 +288,7 @@ class AdiabaticEliminator:
         a, b = self._index_of_state(state_a), self._index_of_state(state_b)
         return float(0.5 * sum(np.abs(matrix[a, a] - matrix[b, b])**2 for matrix, _ in self._scattering_operators))
 
-    # ---- Steps of the elimination, called in order by __init__ ----
-    # Each step receives the object it works on and the results of earlier steps as arguments, and returns its own results.
-    # The split of the basis (_P, _Q, _reduced_basis, _full_to_reduced_basis_index_map; step 2) and the frequency
-    # resolution (step 3) are read from the instance.
+    # Steps of the elimination, called in order by __init__ 
     def _partition_basis(self, basis: StandardBasis, levels_to_eliminate: list[EnergyLevel]) -> tuple[list[int], list[int], StandardBasis]:
         """ Split the basis into kept and eliminated states and build the reduced basis. Levels are matched by name in
             every AtomicStructure DOF; kept states are matched to the reduced basis by their components. Returns (full-basis
@@ -455,8 +452,7 @@ class AdiabaticEliminator:
                           f"{self._validity_threshold}; second-order results may be inaccurate.", stacklevel=3)
         return couplings_with_denominators, float(max_ratio)
 
-    def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator],
-                                     couplings_with_denominators: dict) -> tuple:
+    def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator], couplings_with_denominators: dict) -> tuple:
         """ H_eff (class docstring). Returns (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept
             oscillating shifts, dropped fast terms). """
         reduced_basis, reduced_states = self._reduced_basis, self._reduced_basis.states
