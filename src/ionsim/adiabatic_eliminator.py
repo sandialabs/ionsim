@@ -528,13 +528,13 @@ class AdiabaticEliminator:
                 output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, np.real(diagonal),
                                                                         modulation_function=mod_function))
 
-        # Couplings among kept states (unchanged and second order): one CouplingOperator per (mod_function, bare rate), as a
-        # CouplingOperator has a single rate; equal (row, column) are summed.
+        # Couplings among kept states (both unchanged and from elimination): 
         def bare_rate(coupling: tuple) -> float:
             row, column, _, rate, _ = coupling
             return rate - (reduced_frame[row] - reduced_frame[column])
         def mod_function_of(coupling: tuple) -> Callable | None:
             return coupling[4]
+
         for group in _group(couplings, bare_rate, resolution, modulation_of=mod_function_of):
             strengths = {}
             for row, column, strength, _, _ in group:
@@ -545,9 +545,9 @@ class AdiabaticEliminator:
             if elements:
                 output_operators.append(CouplingOperator(reduced_basis, elements, mod_function_of(group[0])))
 
+        # Build effective Hamiltonian model  
         effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame, hamiltonian.sparse)
-        return (effective_hamiltonian, light_shifts, time_averaged_oscillating_shifts, kept_oscillating_shifts,
-                dropped_fast_terms)
+        return (effective_hamiltonian, light_shifts, time_averaged_oscillating_shifts, kept_oscillating_shifts, dropped_fast_terms)
 
     def _build_effective_dissipator(self, dissipator: Dissipator | None, lindblad_channels: list, unchanged_lindblad: list,
                                     couplings_with_denominators: dict) -> tuple:
