@@ -9,12 +9,11 @@
 
 import numpy as np
 from numpy.fft import ifft, fft, fft2, fftshift, ifftshift 
-from numpy.linalg import multi_dot
 from dataclasses import dataclass, replace
 from icecream import ic
 
 from ionsim.energy_level import EnergyEigenstate
-from ionsim.operator import Operator, CouplingOperator
+from ionsim.operators import Operator, CouplingOperator
 from ionsim.atomic_internal_energy_level import AtomicInternalEnergyLevel
 from ionsim.degree_of_freedom import DegreeOfFreedom, AtomicStructure, MotionalMode
 from ionsim.custom_types import Vector, Matrix
@@ -239,18 +238,19 @@ class State:
         return np.clip(probabilities, 0., 1.)
  
     def compute_density_matrix_traced_over_degree_of_freedom(self, degree_of_freedom: DegreeOfFreedom):
-        """Compute a reduced density matrix by tracing out a degree of freedom in the basis."""
-        size = len(degree_of_freedom.energy_levels)
-        vecs = list(np.eye(size))
-        new_size = int(len(self.basis.vectors)/size)
-        small_density_matrix = np.zeros((new_size, new_size), dtype='complex')
-        for n in range(size):
-            bra = vecs[n].T
-            ket = np.array([[c] for c in vecs[n]])
-            proj_left = self.basis.enlarge_matrix(bra, [degree_of_freedom])
-            proj_right = self.basis.enlarge_matrix(ket, [degree_of_freedom])
-            small_density_matrix += multi_dot([proj_left, self.density_matrix, proj_right])
-        return small_density_matrix
+        """Compute a reduced density matrix by tracing out a degree of freedom in the basis, i.e., by summing over its index
+            of the density matrix written as a tensor with one row and one column index per degree of freedom."""
+        dofs = self.basis.degrees_of_freedom
+        matches = [i for i, dof in enumerate(dofs) if dof is degree_of_freedom]
+        if not matches:
+            raise IonSimError(f'Degree of freedom to trace out {degree_of_freedom} is not in the basis.')
+        if len(matches) > 1:
+            raise IonSimError(f'Degree of freedom to trace out {degree_of_freedom} appears {len(matches)} times in the basis.')
+        index_of_dof = matches[0]
+        dims = [len(dof.energy_levels) for dof in dofs]
+        new_size = int(len(self.basis.vectors)/dims[index_of_dof])
+        tensor = np.asarray(self.density_matrix).reshape(dims + dims)
+        return np.trace(tensor, axis1=index_of_dof, axis2=index_of_dof + len(dims), dtype='complex').reshape(new_size, new_size)
 
     def project_to_qubit_subspace(self, non_qubit_levels: list[AtomicInternalEnergyLevel]):
         """ Projects the state onto the qubit subspace """
@@ -350,8 +350,9 @@ class State:
 
         """
         # Check that observable and density matrix are compatible 
-        if isinstance(observable_operator, CouplingOperator) and observable_operator.oscillation_rate != 0.:
-            raise IonSimeError(f"Observable operator must be a static operator, but oscillation rate is {observable_operator.oscillation_rate}.")
+        if isinstance(observable_operator, CouplingOperator): 
+            if observable_operator.couplings and observable_operator.couplings[0].oscillation_rate != 0.:
+                raise IonSimError(f"Observable operator must be a static operator, but oscillation rate is {observable_operator.couplings[0].oscillation_rate}.")
 
         return self.compute_matrix_observable_expectation(observable_operator.static_matrix) 
 

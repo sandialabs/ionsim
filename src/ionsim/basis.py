@@ -12,6 +12,8 @@ from typing import Callable
 from functools import wraps 
 from scipy.sparse import csr_matrix
 from scipy.sparse import kron as skron
+from scipy.sparse import issparse
+from scipy.sparse import identity as sparse_identity
 from itertools import product
 
 from abc import ABC, abstractmethod
@@ -30,6 +32,41 @@ from ionsim.custom_types import Vector, Matrix
 from ionsim.named_operators import Pauli
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD, NUMERICAL_ERROR_THRESHOLD
 
+def _identity(matrix):
+    """ No-op embedding, used when the given degrees of freedom are already the full basis in basis order. """
+    return matrix
+
+
+def _permuted_kron_embedder(full_dims: list[int], order: list[int], n_target_factors: int) -> Callable:
+    """ Return a function computing full = P^T kron(matrix, I) P without forming the permutation matrix P, which maps the basis-ordered
+            matrix to an ordering given by order. 
+
+        `full_dims` are the dimensions of the tensor factors in the full (basis) ordering. Full Hilbert space has dimension D = prod(dims) 
+        `order` lists those factors in the ordering of kron(matrix, I): its first `n_target_factors` entries are the factors `matrix` acts on, in its tensor
+            order, and the remaining entries are the factors receiving the identity. The permutation is applied by indexing,
+            which costs O(number of nonzero entries) instead of the O(D^3) of multiplying by permutation matrices.
+        - example: enlarging a two-qubit matrix with dofs [[dofs[2], dofs[0]] requires dims = [2,2,2] (3-qubits) and order = [2, 0, 1], 
+            because order indicates that the operation is on qubits indexed by 2 and 0, while the rest of the indices should be in basis order.  
+
+    """
+    target_dim = int(np.prod([full_dims[i] for i in order[:n_target_factors]]))
+    rest_dim = int(np.prod([full_dims[i] for i in order[n_target_factors:]]))  # np.prod([]) == 1.0 when all factors are targeted
+    # permuted_to_basis[k] is the basis-ordered flat index of the k-th flat index in the permuted ordering. We need
+    # the inverse: full[i, j] = permuted[basis_to_permuted[i], basis_to_permuted[j]].
+    permuted_to_basis = np.arange(target_dim * rest_dim).reshape(full_dims).transpose(order).reshape(-1)
+    basis_to_permuted = np.argsort(permuted_to_basis)
+
+    def embed(matrix: Matrix) -> Matrix:
+        if matrix.shape != (target_dim, target_dim):
+            raise IonSimError(f'shape {matrix.shape} does not match the expected shape '
+                              f'{(target_dim, target_dim)} for the given degrees of freedom.')
+        if issparse(matrix):
+            permuted = skron(matrix, sparse_identity(rest_dim), format='csr')
+            return csr_matrix(permuted[basis_to_permuted][:, basis_to_permuted])
+        permuted = np.kron(matrix, np.eye(rest_dim))
+        return permuted[np.ix_(basis_to_permuted, basis_to_permuted)]
+    return embed
+
 
 @dataclass(frozen=True, eq=False)
 class Basis(ABC):
@@ -40,6 +77,11 @@ class Basis(ABC):
     @abstractmethod
     def vectors(self):
         """Basis-state vectors."""
+
+    @property
+    def atomic_structure_DOFs(self):
+        """ Returns list of atomic structure degrees of freedom or empty list if none. """
+        return [DOF for DOF in self.degrees_of_freedom if isinstance(DOF, AtomicStructure)]
 
     @property
     def change_of_basis_matrix(self):
@@ -65,7 +107,14 @@ class Basis(ABC):
     def motional_modes(self) -> list[MotionalMode]:
         return [dof for dof in self.degrees_of_freedom if isinstance(dof, MotionalMode)]
 
-         
+    def has_same_dofs(self, other):
+        """ Check if equivalent DOFs in a different basis """ 
+        if self is other:
+            return True
+        if len(self.degrees_of_freedom) != len(other.degrees_of_freedom):
+            return False
+        return all(dof0 is dof1 for dof0, dof1 in zip(self.degrees_of_freedom, other.degrees_of_freedom))
+
     def transform_vector_to_standard_basis(self, vector: Vector):
         """Transform a vector in this basis to the standard basis."""
         return self.change_of_basis_matrix.dot(vector)
@@ -138,30 +187,89 @@ class Basis(ABC):
             return self.compute_superoperator_from_unitary_operator(unitary_operator_function(*args, **kwargs))
         return wrapper
 
-    # TODO: change name to array since it works for vectors too. We use it for both row and columns vectors. 
-    # TODO: implement sparse matrices
-    def enlarge_matrix(self, matrix: Matrix, current_dofs: list[DegreeOfFreedom]): 
-        """Enlarge the dimension of a matrix with some degrees of freedome to include all degrees of freedom in the basis."""
-        if len(current_dofs) == len(self.degrees_of_freedom):
-            return matrix
-        if len(current_dofs) == 1:
-            return self.enlarge_one_dof_matrix(matrix, current_dofs[0])
-        else:
-            raise IonSimError('Enlarging a matrix for more than one degree of freedom is not currently implemented.')
+    def enlarge_matrix(self, matrix: Matrix, target_dofs: Sequence[DegreeOfFreedom]):
+        """ Enlarge a matrix acting on some degrees of freedom to act on all degrees of freedom in the basis.
 
-    def enlarge_matrix_function(self, matrix_function: Callable, current_dofs: list[DegreeOfFreedom]):
-        """Enlarge the dimension of a matrix function with some degrees of freedom to include all degrees of freedom in the basis."""
-        if len(current_dofs) == len(self.degrees_of_freedom):
-            return matrix_function
-        @wraps(matrix_function)
+            The tensor-product ordering of `matrix` is given by `target_dofs`: `target_dofs[0]` is the (left-most) factor. 
+            The degrees of freedom need not be adjacent in the basis, nor in basis order. 
+
+            For example, a two-qubit gate (U) with target_dofs = [dofs[3], dofs[0]] treats qubit 3 as U's first factor and qubit 0 as its second.
+            
+            Identity is applied to all degrees of freedom not listed. 
+        """
+        return self._embedding_function(target_dofs)(matrix)
+
+    def enlarge_matrix_function(self, matrix_function: Callable, target_dofs: Sequence[DegreeOfFreedom]):
+        """ Enlarge the dimension of a matrix function with some degrees of freedom to include all degrees of freedom in the basis.
+
+            The degrees of freedom are checked, and the index permutation is computed once when this method is called 
+                rather than on every call of the returned function.
+        """
+        return self._wrap_with_embedding(matrix_function, self._embedding_function(target_dofs))
+
+    def _dof_indices(self, target_dofs: Sequence[DegreeOfFreedom]) -> list[int]:
+        """ Positions in this basis of `target_dofs` (matched by identity), with validation."""
+        if len(target_dofs) == 0:
+            raise IonSimError('At least one degree of freedom must be given to enlarge a matrix.')
+        indices = []
+        for target_dof in target_dofs:
+            matches = [i for i, dof in enumerate(self.degrees_of_freedom) if dof is target_dof]
+            if not matches:
+                raise IonSimError(f'Degree of freedom {target_dof!r} is not in the basis.')
+            indices.append(matches[0])
+        if len(set(indices)) != len(indices):
+            raise IonSimError('Each degree of freedom may appear at most once when enlarging a matrix.')
+        return indices
+
+    def _embedding_function(self, target_dofs: Sequence[DegreeOfFreedom], superoperator: bool = False) -> Callable:
+        """ Return a function mapping an operator on `target_dofs` (in that tensor order) to one on the full basis.
+
+            With `superoperator=False` the operator acts on state vectors (factors: one per degree of freedom). With
+            `superoperator=True` it acts on column-stacked density matrices: vec(rho)[i + D*j] = rho[i, j] has flat index
+            j*D + i, so its tensor factors are column index of each dof, then row index of each dof. 
+        """
+        n_dofs = len(self.degrees_of_freedom)
+        indices = self._dof_indices(target_dofs)
+        if indices == list(range(n_dofs)):
+            return _identity
+        dims = [len(dof.energy_levels) for dof in self.degrees_of_freedom]
+        rest = [i for i in range(n_dofs) if i not in indices]
+        if superoperator:
+            order = indices + [n_dofs + i for i in indices] + rest + [n_dofs + i for i in rest]
+            return _permuted_kron_embedder(dims + dims, order, n_target_factors=2*len(indices)) 
+        if len(indices) == 1:
+            # Keep the existing single-dof path so single-dof results are unchanged from before (note it skips the
+            # shape check of _permuted_kron_embedder)
+            target_dof = target_dofs[0]
+            return lambda matrix: self.enlarge_one_dof_matrix(matrix, target_dof)
+        return _permuted_kron_embedder(dims, indices + rest, n_target_factors=len(indices)) 
+
+    @staticmethod
+    def _wrap_with_embedding(function: Callable, embed: Callable) -> Callable:
+        """Compose `embed` with a matrix-valued `function`, returning `function` itself when no embedding is needed."""
+        if embed is _identity:
+            return function
+        @wraps(function)
         def wrapper(*args, **kwargs):
-            if len(current_dofs) == 1:
-                return self.enlarge_one_dof_matrix(matrix_function(*args, **kwargs), current_dofs[0])
-            else:
-                raise IonSimError('Enlarging a matrix function for more than one degree of freedom is not currently implemented.')
+            return embed(function(*args, **kwargs))
         return wrapper
 
-    def enlarge_one_dof_matrix(self, matrix: Matrix, current_dof: DegreeOfFreedom):
+    def enlarge_superoperator(self, superoperator: Matrix, target_dofs: Sequence[DegreeOfFreedom]):
+        """ Enlarge a superoperator acting on some degrees of freedom to act on all degrees of freedom in the basis.
+
+            `superoperator` acts on column-stacked density matrices of the subsystem `target_dofs`, in the same convention
+            as `compute_supervector_from_density_matrix` and `compute_superoperator_from_unitary_operator` (S = U^* ⊗ U),
+            with the subsystem's tensor ordering given by `target_dofs` as in `enlarge_matrix`. The identity channel is
+            applied to all degrees of freedom not listed.
+        """
+        return self._embedding_function(target_dofs, superoperator=True)(superoperator)
+
+    def enlarge_superoperator_function(self, superoperator_function: Callable, target_dofs: Sequence[DegreeOfFreedom]):
+        """ Enlarge a superoperator function acting on some degrees of freedom to act on all degrees of freedom in the basis.
+            See `enlarge_superoperator`. The degrees of freedom are validated, and the index permutation is computed, once. """
+        return self._wrap_with_embedding(superoperator_function, self._embedding_function(target_dofs, superoperator=True))
+
+    def enlarge_one_dof_matrix(self, matrix: Matrix, target_dof: DegreeOfFreedom):
         """Enlarge the dimension of an matrix with one degree of freedom to include all degrees of freedom in the basis."""
         sparse = isinstance(matrix, csr_matrix) # TODO: use better design to aviod this isinstance
         if sparse: 
@@ -171,7 +279,7 @@ class Basis(ABC):
             kron = np.kron
             large_matrix = np.array([1])
         for dof in self.degrees_of_freedom:
-            if dof is current_dof:
+            if dof is target_dof:
                 large_matrix = kron(large_matrix, matrix)
             else:
                 # large_matrix = kron(large_matrix, np.eye(matrix.shape[0]))
@@ -257,11 +365,16 @@ class StandardBasis(Basis):
             levels_to_keep = [l for l in dof.energy_levels if l in levels]
 
         if isinstance(dof, AtomicStructure):
-            return AtomicStructure(levels_to_keep, dof.name) 
+            return AtomicStructure(levels_to_keep, dof.atomic_mass, dof.atomic_charge, dof.name) 
         elif isinstance(dof, MotionalMode):
             return MotionalMode(levels_to_keep, dof.name) 
         else:
             raise IonSimError(f"Levels to project must refer to levels from a motional mode or atomic structure DOF.")
+
+    @cached_property
+    def state_indices(self) -> dict:
+        """ Index of each basis state in the basis."""
+        return {state: index for index, state in enumerate(self.states)}
    
  
 @dataclass(frozen=True, eq=False)

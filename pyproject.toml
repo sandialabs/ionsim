@@ -33,6 +33,17 @@ classifiers = [
 ]
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+tutorials = [
+    "notebook",
+]
+qiskit-integration = [
+    "qiskit>=2.5",
+]
+jaqalpaq-integration = [
+    "jaqalpaq",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

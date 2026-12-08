@@ -8,17 +8,17 @@
 #***************************************************************************************************
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
+import warnings
 from typing import Any, Callable
 from scipy.integrate import trapezoid as trapz
 import itertools as it
 from concurrent.futures import ProcessPoolExecutor
-from scipy.integrate import odeint, solve_ivp, ode
+from scipy.integrate import odeint, solve_ivp, ode, ODEintWarning
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse import kron as skron 
-from icecream import ic
 
 from ionsim.custom_types import Vector, AnyMatrix 
 from ionsim.ionsim_error import IonSimError
@@ -71,15 +71,18 @@ def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | Non
         return result.toarray()
 
 def solve_time_evolution_equation(interaction_function: Callable, initial_state_vector: Vector, duration: float,
-    time_evals: Vector | None = None, ode_solver: str = 'odeintz', **kwargs):
-    """Solve the time-dependent Schrodinger equation or the vectorized Lindblad master equation."""
-    #print(f'Solving ODE with {ode_solver}.')
+    time_evals: Vector | None = None, ode_solver: str = 'odeintz', apply: Callable | None = None, **kwargs):
+    """Solve the time-dependent Schrodinger equation or the vectorized Lindblad master equation, dy/dt = -i A(t) y.
+        - interaction_function(t) returns the matrix A(t).
+        - apply(y, t), if given, returns A(t) y without forming A(t), and the solvers use it for the right-hand side. zvode still
+            uses A(t) for its Jacobian.
+    """
     if ode_solver == 'odeintz':
-        return OdeIntz(interaction_function, initial_state_vector, duration, time_evals, **kwargs).solve()
+        return OdeIntz(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
     elif ode_solver == 'solve_ivp':
-        return SolveIvp(interaction_function, initial_state_vector, duration, time_evals, **kwargs).solve()
+        return SolveIvp(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
     elif ode_solver == 'zvode':
-        return ZVODE(interaction_function, initial_state_vector, duration, time_evals, **kwargs).solve()
+        return ZVODE(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
     else:
         raise IonSimError(f'ODE solver {ode_solver} is not implemented.')
 
@@ -92,6 +95,13 @@ class OdeSolver(ABC):
     initial_vector: Vector
     duration: float
     time_evals: Vector | None
+    apply: Callable | None = field(default=None, kw_only=True)
+
+    def apply_interaction(self, y: Vector, t: float) -> Vector:
+        """A(t) y, by apply(y, t) when given, and otherwise by the matrix A(t)."""
+        if self.apply is None:
+            return self.interaction_function(t).dot(y)
+        return self.apply(y, t)
 
     @abstractmethod
     def solve(self):
@@ -102,27 +112,28 @@ class OdeIntz(OdeSolver):
     """A complex-valued version of Python's odeint routine."""
     def solve(self):
         """Solves the ODE."""
-        def right_hand_side(t, y):
-            return self.interaction_function(t).dot(-1j * y)
-        def right_hand_side_flip_args(y, t):
-            return right_hand_side(t, y)
+        def right_hand_side(y, t):
+            return -1j * self.apply_interaction(y, t)
         if self.time_evals is None:
             times = np.linspace(0, self.duration, 4)
         else:
             times = self.time_evals
         y0 = np.array(self.initial_vector, dtype='complex')
-        result = odeintz(right_hand_side_flip_args, y0, times)
+        result = odeintz(right_hand_side, y0, times)
         return list(times), [y for y in result]
 
 @dataclass(frozen=True, eq=False)
 class SolveIvp(OdeSolver):
     """Python's solve_ivp routine."""
+    atol: float = 1e-6
+    rtol: float = 1e-3
+
     def solve(self):
         """Solves the ODE."""
         def right_hand_side(t, y):
-            return self.interaction_function(t).dot(-1j * y)
+            return -1j * self.apply_interaction(y, t)
         y0 = np.array(self.initial_vector, dtype='complex')
-        result = solve_ivp(right_hand_side, (0, self.duration), y0, t_eval=self.time_evals)
+        result = solve_ivp(right_hand_side, (0, self.duration), y0, t_eval=self.time_evals, atol=self.atol, rtol=self.rtol)
         return list(result['t']), [result['y'][:, i] for i in range(len(result['t']))]
 
 @dataclass(frozen=True, eq=False)
@@ -148,12 +159,12 @@ class ZVODE(OdeSolver):
         initial_state = self.initial_vector
 
         if initial_state is None:
-            initial_state = _np.zeros(n_states)
+            initial_state = np.zeros(n_states)
             initial_state[0] = 1.
 
         intermediate_states = [initial_state]
         def schrodinger(t, y):
-            return  -1.0j * hamiltonian(t).dot(y)
+            return -1.0j * self.apply_interaction(y, t)
         def jacobian(t, y):
             tempham = hamiltonian(t)
             if sparse.issparse(tempham):
@@ -343,7 +354,15 @@ def odeintz(func, z0, t, **kwargs):
         # a np.float64 view of that array.
         return np.asarray(dzdt, dtype=np.complex128).view(np.float64)
 
-    result = odeint(realfunc, z0.view(np.float64), t, **kwargs)
+    # odeint warns, and returns values that are not solutions, when it stops early: e.g., after mxstep steps (500 by default)
+    # between two output times. Raise instead.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', ODEintWarning)
+        try:
+            result = odeint(realfunc, z0.view(np.float64), t, **kwargs)
+        except ODEintWarning as warning:
+            raise IonSimError(f'The ODE solver did not reach the end of the evolution: {warning} '
+                              'Pass more time_evals, or use another ode_solver.') from None
 
     if kwargs.get('full_output', False):
         z = result[0].view(np.complex128)

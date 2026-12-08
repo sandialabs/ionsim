@@ -19,7 +19,7 @@ from ionsim.process import Gate, Circuit
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis
 from ionsim.named_operators import Unitary
-from ionsim.operator import EnergyShiftOperator
+from ionsim.operators import EnergyShiftOperator
 from ionsim.state import State
 from ionsim.gate_set_model import GateSetModel, CIRCUIT_NOISE
 from ionsim.gst_circuit_planner import GSTCircuitPlanner

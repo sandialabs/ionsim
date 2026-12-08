@@ -15,7 +15,7 @@ from ionsim.process import Gate, Circuit
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis
 from ionsim.named_operators import Unitary, Pauli
-from ionsim.operator import EnergyShiftOperator, CouplingOperator
+from ionsim.operators import EnergyShiftOperator, CouplingOperator
 from ionsim.state import State 
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian

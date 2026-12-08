@@ -8,6 +8,7 @@
 #***************************************************************************************************
 import unittest
 import warnings
+import dataclasses
 
 import numpy as np
 import sympy
@@ -15,10 +16,12 @@ from sympy.physics.wigner import wigner_3j, wigner_6j
 import scipy.constants as const
 
 from ionsim.degree_of_freedom import AtomicStructure
+from ionsim.basis import StandardBasis 
 from ionsim.atomic_internal_energy_level import (
-    compute_dipole_amplitude, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
-    J1L2HyperfineLevel,
+    compute_dipole_amplitude, reduced_dipole_matrix_element, reduced_quadrupole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
+    J1L2HyperfineLevel, electric_multipole_order, reduced_matrix_element_sign,
 )
+from ionsim.lindbladian import DissipatorSpontaneousEmission 
 from ionsim.ionsim_error import IonSimError
 
 
@@ -149,7 +152,7 @@ class TestDipoleAmplitude(unittest.TestCase):
         return np.arange(abs(j - self.I), j + self.I + 1)
 
     def _steck_closed_form(self, f, mf, jp, fp, mfp, q):
-        """Steck Eqs. 35-36: 3j x 6j, with the (2F'+1) prefactor."""
+        """Steck Eqs. 35-36: <F mF| e r_q |F' mF'> (3j x 6j, with the (2F'+1) prefactor), Steck's q = mF - mF'."""
         f, mf, jp, fp, mfp = map(_rational, (f, mf, jp, fp, mfp))
         j, i = _rational(self.J), _rational(self.I)
         three_j = (-1)**(fp - 1 + mf) * sympy.sqrt(2*f + 1) * wigner_3j(fp, 1, f, mfp, q, -mf)
@@ -166,8 +169,9 @@ class TestDipoleAmplitude(unittest.TestCase):
                                 with self.subTest(jp=jp, f=f, mf=mf, fp=fp, mfp=mfp, q=q):
                                     amplitude = compute_dipole_amplitude(self._hf(self.J, f, mf),
                                                                          self._hf(jp, fp, mfp, term_symbol, 1), q)
+                                    # IonSim's q = m_e - m_g: <e| r_q |g> = (-1)^q <g| r_{-q} |e>_Steck
                                     self.assertAlmostEqual(amplitude,
-                                                           self._steck_closed_form(f, mf, jp, fp, mfp, q), places=12)
+                                                           (-1)**q * self._steck_closed_form(f, mf, jp, fp, mfp, -q), places=12)
 
     def test_sum_rule_all_bases(self):
         """Total strength out of every ground sublevel is 1, for |F,mF>, |mJ,mI>, and mixed pairs."""
@@ -184,13 +188,13 @@ class TestDipoleAmplitude(unittest.TestCase):
                         self.assertAlmostEqual(total, 1.0, places=10)
 
     def test_d2_cycling_transition(self):
-        amplitude = compute_dipole_amplitude(self._hf(self.J, 2, 2), self._hf(1.5, 3, 3, 'P3/2', 1), -1)
+        amplitude = compute_dipole_amplitude(self._hf(self.J, 2, 2), self._hf(1.5, 3, 3, 'P3/2', 1), 1)   # sigma+
         self.assertAlmostEqual(amplitude**2, 0.5, places=12)
 
     def test_fine_structure_levels(self):
         ground = LSFineLevel(n=5, j=0.5, term_symbol='S1/2', fine_energy=0., hyperfine_A=0., l=0, s=0.5, mj=0.5)
         excited = LSFineLevel(n=5, j=1.5, term_symbol='P3/2', fine_energy=0., hyperfine_A=0., l=1, s=0.5, mj=1.5)
-        self.assertAlmostEqual(compute_dipole_amplitude(ground, excited, -1)**2, 0.5, places=12)
+        self.assertAlmostEqual(compute_dipole_amplitude(ground, excited, 1)**2, 0.5, places=12)   # sigma+
 
     def test_j1l2_uses_level_j(self):
         """171Yb+ [3/2]1/2 has J = 1/2; the old code used k + s2. S1/2 -> [3/2]1/2 sum rule must be 1."""
@@ -208,7 +212,102 @@ class TestDipoleAmplitude(unittest.TestCase):
         pb = LSPaschenBackLevel(n=5, j=0.5, term_symbol='S1/2', fine_energy=0., hyperfine_A=0., l=0, s=0.5,
                                 i=self.I, mi=0.5, ml=0, ms=0.5)
         with self.assertRaises(IonSimError):
-            compute_dipole_amplitude(pb, self._hf(1.5, 3, 3, 'P3/2', 1), -1)
+            compute_dipole_amplitude(pb, self._hf(1.5, 3, 3, 'P3/2', 1), 1)
+
+class TestDecayChannels(unittest.TestCase):
+
+    def test_coherent_channels_reproduce_decay_rates(self):
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'P3/2'])
+        basis = StandardBasis([atom])
+        ground = [l for l in atom.energy_levels if l.term_symbol == 'S1/2']
+        excited = [l for l in atom.energy_levels if l.term_symbol != 'S1/2']
+        def total(dissipator):
+            return sum(op.static_matrix.toarray().conj().T @ op.static_matrix.toarray() for op in dissipator.operators)
+        secular = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited)
+        coherent = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited, coherent_channels=True)
+        self.assertEqual(len(coherent.operators), 3)  # q = -1, 0, +1 into S1/2
+        np.testing.assert_allclose(np.diag(total(coherent)), np.diag(total(secular)), rtol=1e-12)
+        # complete ground manifold: the channels are orthogonal on the excited states
+        T = total(coherent)
+        np.testing.assert_allclose(T - np.diag(np.diag(T)), 0., atol=1e-9 * np.max(np.abs(T)))
+
+    def test_derived_reduced_dipole_elements(self):
+        """ Without tabulated values, <S1/2||er||P_J> follows from lifetime and branching ratio (Steck Eq. 38); E2 decays
+            are not derived, and tabulated values take precedence. """
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'D3/2'])
+        manifold = {}
+        for level in atom.energy_levels:
+            manifold.setdefault(level.term_symbol, level)
+        for lower in ('S1/2', 'D3/2'):
+            g, e = manifold[lower], manifold['P1/2']
+            reduced = reduced_dipole_matrix_element(g, e) * const.e * const.value('Bohr radius')
+            omega_0 = e.fine_energy - g.fine_energy
+            rate = omega_0**3 / (3. * np.pi * const.epsilon_0 * const.hbar * const.c**3) * (2. * g.j + 1.) / (2. * e.j + 1.) * reduced**2
+            self.assertAlmostEqual(rate * e.lifetime / e.branching_ratios[lower], 1., places=10)
+            self.assertGreater(reduced, 0.)
+        self.assertIsNone(reduced_dipole_matrix_element(manifold['S1/2'], manifold['D3/2']))
+        tabulated = dataclasses.replace(manifold['P1/2'], reduced_dipole_matrix_elements={'S1/2': 1.234})
+        self.assertEqual(reduced_dipole_matrix_element(manifold['S1/2'], tabulated), 1.234)
+
+    def test_derived_reduced_quadrupole_elements(self):
+        """ Without tabulated values, <S1/2||e r^2 C^(2)||D_J> (Steck convention) follows from the D lifetime:
+            Gamma = omega^5 / (60 pi eps0 hbar c^5) (2J + 1)/(2J' + 1) |<J||Q||J'>|^2. E1 pairs and fine-structure pairs of one term are not derived as E2,
+            tabulated values take precedence, and a value stored on the lower manifold is an error. """
+        atom = AtomicStructure.from_species(species='40Ca+', term_symbols=['S1/2', 'D3/2', 'D5/2'])
+        manifold = {}
+        for level in atom.energy_levels:
+            manifold.setdefault(level.term_symbol, level)
+        g = manifold['S1/2']
+        for upper in ('D3/2', 'D5/2'):
+            e = manifold[upper]
+            reduced = reduced_quadrupole_matrix_element(g, e) * const.e * const.value('Bohr radius')**2
+            omega_0 = e.fine_energy - g.fine_energy
+            rate = omega_0**5 / (60. * np.pi * const.epsilon_0 * const.hbar * const.c**5) * (2. * g.j + 1.) / (2. * e.j + 1.) * reduced**2
+            self.assertAlmostEqual(rate * e.lifetime, 1., places=10)
+            self.assertIsNone(reduced_dipole_matrix_element(g, e))
+        self.assertIsNone(reduced_quadrupole_matrix_element(manifold['D3/2'], manifold['D5/2']))  # same term: M1, not E2
+        yb = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2'])
+        self.assertIsNone(reduced_quadrupole_matrix_element(*[next(l for l in yb.energy_levels if l.term_symbol == t) for t in ('S1/2', 'P1/2')]))
+        tabulated = dataclasses.replace(manifold['D5/2'], reduced_quadrupole_matrix_elements={'S1/2': 6.5})
+        self.assertEqual(reduced_quadrupole_matrix_element(g, tabulated), 6.5)
+        with self.assertRaises(IonSimError):
+            reduced_quadrupole_matrix_element(dataclasses.replace(g, reduced_quadrupole_matrix_elements={'D5/2': 6.5}), manifold['D5/2'])
+
+
+
+class TestParityAndMultipoleOrder(unittest.TestCase):
+
+    def setUp(self):
+        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'D3/2', '[3/2]1/2'])
+        self.levels = {}
+        for level in atom.energy_levels:
+            self.levels.setdefault(level.term_symbol, level)
+
+    def test_parity_of_each_level_class(self):
+        """ Every LS-coupled class reports (-1)^L; j1l2-coupled levels have no parity. """
+        common = dict(n=5, fine_energy=0., hyperfine_A=0., s=0.5)
+        for l, term_symbol, parity in ((0, 'S1/2', 1), (1, 'P1/2', -1)):
+            levels = [LSFineLevel(j=0.5, term_symbol=term_symbol, l=l, mj=0.5, **common),
+                      LSHyperfineLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, f=1, mf=0, **common),
+                      LSBackGoudsmitLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, mj=0.5, mi=0.5, **common),
+                      LSPaschenBackLevel(j=0.5, term_symbol=term_symbol, l=l, i=0.5, mi=0.5, ml=0, ms=0.5, **common)]
+            for level in levels:
+                with self.subTest(cls=type(level).__name__, l=l):
+                    self.assertEqual(level.parity, parity)
+        self.assertIsNone(self.levels['[3/2]1/2'].parity)
+
+    def test_parity_and_multipole_order(self):
+        S, P, D, j1l2 = (self.levels[t] for t in ('S1/2', 'P1/2', 'D3/2', '[3/2]1/2'))
+        self.assertEqual([S.parity, P.parity, D.parity, j1l2.parity], [1, -1, 1, None])
+        self.assertEqual(electric_multipole_order(S, P), 1)
+        self.assertEqual(electric_multipole_order(S, D), 2)
+        self.assertIsNone(electric_multipole_order(D, j1l2))
+
+    def test_sign_propagates_misplaced_reduced_element(self):
+        """ A reduced element stored on the lower manifold is a config error; the sign lookup reports it. """
+        S = dataclasses.replace(self.levels['S1/2'], reduced_dipole_matrix_elements={'P1/2': 1.})
+        with self.assertRaises(IonSimError):
+            reduced_matrix_element_sign(S, self.levels['P1/2'], 1)
 
 
 if __name__ == '__main__':

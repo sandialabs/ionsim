@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import warnings
 
 from ionsim.state import State 
-from ionsim.operator import Operator  
+from ionsim.operators import Operator  
 from ionsim.process import Circuit, Gate, Circuit_Process_Matrix_Function, GateProcessMatrixCache
 from ionsim.custom_types import Matrix, Vector
 from ionsim.custom_math import finite_difference_derivatives

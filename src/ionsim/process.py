@@ -18,6 +18,7 @@ import inspect
 import functools
 from functools import reduce, wraps 
 from collections import OrderedDict
+import itertools
 from icecream import ic
 from scipy.integrate import quad_vec
 
@@ -30,7 +31,7 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Lindbladian 
 from ionsim.state import State
-from ionsim.operator import Operator
+from ionsim.operators import Operator
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
@@ -43,14 +44,8 @@ class Process(ABC):
     process_matrix: Matrix
         
     def compute_process_fidelity(self, target_process_matrix: Matrix):
-        """Compute the process fidelity with respect to a target process matrix."""
-        total = 0
-        for basis_state_vector in np.eye(len(self.process_matrix), dtype='complex'):
-            # TODO: is dtype='complex' necessary here? When is it?
-            final_state_vector = self.process_matrix.dot(basis_state_vector)
-            target_state_vector = target_process_matrix.dot(basis_state_vector)
-            total += np.dot(target_state_vector.conj().T, final_state_vector).real
-        return total/len(self.process_matrix)
+        """Compute the process fidelity with respect to a target process matrix T: Re Tr(T^dagger S)/d^2"""
+        return np.vdot(target_process_matrix, self.process_matrix).real/len(self.process_matrix)
 
 @dataclass(frozen=True, eq=False)
 class Gate(Process):
@@ -97,7 +92,7 @@ class Gate(Process):
     @classmethod
     def from_hamiltonian_function(cls, basis: StandardBasis, hamiltonian_function: Callable, duration: float,  
             parameters: dict[str, float], target_dofs: list[DegreeOfFreedom], noise: Noise | None = None):
-        """ Build a gate from a hamiltonian function and its arguments."""
+        """ Build a gate from a function that returns a Hamiltonian object and its arguments."""
         parameter_names = list(parameters.keys())
 
         @wraps(hamiltonian_function)
@@ -118,10 +113,14 @@ class Gate(Process):
             states_to_project: list[EnergyEigenstate] | None=None,
             levels_to_project: list[EnergyLevel] | None=None,
             ode_solver: str = 'odeintz',
-            **ode_solver_kwargs): # TODO: add an option for initial density matrices for the traced out DoFs.
+            *,
+            initial_density_matrices_for_dofs_to_trace_out: list[Matrix] | None = None,
+            **ode_solver_kwargs):
         """ Build a gate by solving the Schrodinger equation for a complete set of initial states.
 
             - optional argument to trace out DOF or project out states. 
+            - for tracing out, give either initial wavefunctions or (keyword-only) initial density matrices of the DOFs to trace out. 
+                A density matrix is replaced by the ensemble of its eigenvectors, weighted by its eigenvalues.
             - for projection info, specify a dictionary with keys 'basis' : StandardBasis & 'states to project' : list[EnergyEigenstate]
             - The gate is built in the reduced or projected basis. 
             - For a gate on a reduced Hilbert space, we use the convention that first DOFS (e.g. motional) are traced out and then 
@@ -129,85 +128,102 @@ class Gate(Process):
                 after tracing out DOFs.  
         """ 
         if dofs_to_trace_out is not None:
-            if initial_wavefunctions_for_dofs_to_trace_out is None:
-                raise IonSimError('Initial wavefunctions must be given for the degrees of freedom to trace out.')
-            if len(dofs_to_trace_out) != len(initial_wavefunctions_for_dofs_to_trace_out):
-                raise IonSimError(
-                    f'Received {len(initial_wavefunctions_for_dofs_to_trace_out)} initial wavefunctions for '
-                    f'{len(dofs_to_trace_out)} degrees of freedom to trace out.'
-                )
-            for i, dof in enumerate(dofs_to_trace_out):
-                if not any(dof is basis_dof for basis_dof in basis.degrees_of_freedom):
-                    raise IonSimError(f'Degree of freedom to trace out {dof} is not in the basis.')
-                if any(dof is other for other in dofs_to_trace_out[:i]):
-                    raise IonSimError(f'Degree of freedom to trace out {dof} was specified more than once.')
-            # Pair each traced-out DoF with its initial wavefunction (DoFs hash by identity).
-            initial_wavefunctions_by_dof = dict(zip(dofs_to_trace_out, initial_wavefunctions_for_dofs_to_trace_out, strict=True))
-
+            if initial_wavefunctions_for_dofs_to_trace_out is not None and initial_density_matrices_for_dofs_to_trace_out is not None:
+                raise IonSimError('Give either initial wavefunctions or initial density matrices for the degrees of freedom to trace out, not both.')
+            if initial_wavefunctions_for_dofs_to_trace_out is not None:
+                _check_dofs_to_trace_out(basis, dofs_to_trace_out, initial_wavefunctions_for_dofs_to_trace_out)
+                ensembles = [[(1., wavefunction)] for wavefunction in initial_wavefunctions_for_dofs_to_trace_out]
+            else:
+                _check_dofs_to_trace_out(basis, dofs_to_trace_out, initial_density_matrices_for_dofs_to_trace_out)
+                ensembles = []
+                for density_matrix in initial_density_matrices_for_dofs_to_trace_out:
+                    weights, vectors = np.linalg.eigh(density_matrix)
+                    ensembles.append([(weight, vector) for weight, vector in zip(weights, vectors.T) if abs(weight) > NUMERICAL_EQUIVALENCE_THRESHOLD])
         projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices = _determine_projection_components(reduced_basis, states_to_project, levels_to_project, basis, dofs_to_trace_out)
 
-        # When tracing out DoFs, the gate acts on the reduced basis: we propagate each reduced-basis
-        # vector tensored with the fixed initial wavefunctions of the traced-out DoFs.
-        initial_vectors = basis.vectors if dofs_to_trace_out is None else reduced_basis.vectors
+        def final_wavefunctions(initial_wavefunctions_by_dof: dict[DegreeOfFreedom, Vector] | None=None):
+            """ The final wavefunctions of the basis states, or of the reduced basis states tensored with the initial wavefunctions of
+                the traced-out DoFs: the columns of the (possibly projected) unitary U, or of the map V = U(. tensor psi). """
+            # When tracing out DoFs, the gate acts on the reduced basis.
+            initial_vectors = basis.vectors if dofs_to_trace_out is None else reduced_basis.vectors
+            wavefunctions = []
+            for i, vector in enumerate(initial_vectors):
+                if states_to_project and (i in unwanted_state_indices):
+                    # Skip basis states that we will ultimately project out.
+                    continue
 
-        final_states = []
-        for i, vector in enumerate(initial_vectors):
-            if states_to_project and (i in unwanted_state_indices):
-                # Skip basis states that we will ultimately project out.
-                continue
-
-            if dofs_to_trace_out is None:
-                initial_state = State.from_wavefunction(basis, vector)
-            else:
-                initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
-
-            if 'time_evals' not in ode_solver_kwargs:
-                final_states.append(
-                    initial_state.propagate_using_schrodinger_equation(
-                        hamiltonian, duration,
-                        ode_solver=ode_solver, **ode_solver_kwargs
-                    )
-                )
-
-            else:
-                states = initial_state.propagate_using_schrodinger_equation(
-                        hamiltonian, duration,
-                        ode_solver=ode_solver, **ode_solver_kwargs
-                    )
-                final_states.append(states[-1])
-            # At the end of each evolution, project out the unwanted states.  
-            # It is equivalent to do the projection at this stage (before building the process matrix) 
-            #  compared to projecting the full process matrix. 
-            if projection: 
-                final_states[-1] = final_states[-1].project_out_states(states_to_project, reduced_basis) 
-
-        if dofs_to_trace_out is None:
-            final_wavefunctions = [fs.wavefunction for fs in final_states]
-            unitary = np.array(final_wavefunctions).T
-        else:
-            unitary = None
-
-        supervectors = []
-        for final_state_p in final_states:
-            for final_state in final_states: # iterate rows with inner loop for column-stacked supervectors
-                density_matrix = np.outer(final_state.wavefunction, final_state_p.wavefunction.conj().T)
-                if dofs_to_trace_out is None and (not projection):
-                    spin_state = State.from_density_matrix(basis, density_matrix)
+                if dofs_to_trace_out is None:
+                    initial_state = State.from_wavefunction(basis, vector)
                 else:
-                    if dofs_to_trace_out is None:
-                        # Set the reduced basis to the new basis specified by the projection 
-                        spin_state = State.from_density_matrix(reduced_basis, density_matrix)
-                    else:
-                        # The partial trace is linear, so applying it to the (generally non-Hermitian)
-                        # operator |psi_i><psi_j| gives the action of the reduced channel on |i><j|.
-                        spin_state = State.from_density_matrix(basis, density_matrix)
-                        for dof in dofs_to_trace_out:
-                            spin_state = spin_state.trace_out_degree_of_freedom(dof)
-                        # Re-express in reduced_basis (same DoFs and ordering) so the gate's basis is consistent.
-                        spin_state = State.from_density_matrix(reduced_basis, spin_state.density_matrix)
-                supervectors.append(spin_state.supervector)
-        process_matrix = np.array(supervectors).T
-        return cls(reduced_basis, process_matrix, unitary=unitary)
+                    initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
+
+ #<<<<<<< HEAD
+ #            if dofs_to_trace_out is None:
+ #                initial_state = State.from_wavefunction(basis, vector)
+ #            else:
+ #                initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
+ #
+ #            if 'time_evals' not in ode_solver_kwargs:
+ #                final_states.append(
+ #                    initial_state.propagate_using_schrodinger_equation(
+ #                        hamiltonian, duration,
+ #                        ode_solver=ode_solver, **ode_solver_kwargs
+ #                    )
+ #                )
+ #
+ #            else:
+ #                states = initial_state.propagate_using_schrodinger_equation(
+ #                        hamiltonian, duration,
+ #                        ode_solver=ode_solver, **ode_solver_kwargs
+ #                    )
+ #                final_states.append(states[-1])
+ #            # At the end of each evolution, project out the unwanted states.  
+ #            # It is equivalent to do the projection at this stage (before building the process matrix) 
+ #            #  compared to projecting the full process matrix. 
+ #            if projection: 
+ #                final_states[-1] = final_states[-1].project_out_states(states_to_project, reduced_basis) 
+ #
+ #=======
+                final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
+                if 'time_evals' in ode_solver_kwargs:
+                    final_state = final_state[-1]
+                # At the end of each evolution, project out the unwanted states.
+                # It is equivalent to do the projection at this stage (before building the process matrix)
+                #  compared to projecting the full process matrix.
+                if projection:
+                    final_state = final_state.project_out_states(states_to_project, reduced_basis)
+                wavefunctions.append(final_state.wavefunction)
+            return np.array(wavefunctions).T
+
+        # TODO: how can we do multiprocessing outside of main?
+        # from concurrent.futures import ProcessPoolExecutor
+        # def propagate(vector):
+        #     if traced_out_dofs is None:
+        #         initial_state = State.from_wavefunction(basis, vector)
+        #     else:
+        #         # wavefunction = basis.build_wavefunction(vector, traced_out_initial_wavefunction, [traced_out_dof])
+        #         # TODO: crate the method above and use instead of line below
+        #         wavefunction = np.kron(vector, traced_out_initial_wavefunction)
+        #         initial_state = State.from_wavefunction(basis, wavefunction)
+        #     initial_state.propagate_using_schrodinger_equation(hamiltonian, duration)
+        # with ProcessPoolExecutor() as executor:
+        #     results = executor.map(propagate, reduced_basis.vectors)
+        # final_states = list(results)
+        if dofs_to_trace_out is None:
+            # Directly compute the superoperator conj(U) \otimes U
+            unitary = final_wavefunctions()
+            return cls(reduced_basis, reduced_basis.compute_superoperator_from_unitary_operator(unitary), unitary=unitary)
+
+        # The gate is linear in the initial state, so it is the weighted sum over all products of one member of the ensemble per
+        # traced-out DoF. For each product, the process matrix is the sum of conj(K) x K over the Kraus operators K = e^dagger V,
+        # one for each basis state e of the traced-out DoFs.
+        process_matrix = 0
+        for product in itertools.product(*ensembles):
+            weights, wavefunctions = zip(*product)
+            V = final_wavefunctions(dict(zip(dofs_to_trace_out, wavefunctions, strict=True)))  # DoFs hash by identity
+            process_matrix = process_matrix + np.prod(weights) * sum(reduced_basis.compute_superoperator_from_unitary_operator(kraus_operator)
+                                                                     for kraus_operator in _kraus_operators(basis, V, dofs_to_trace_out))
+        return cls(reduced_basis, process_matrix, unitary=None)
 
     @classmethod
     def from_lindbladian(cls, basis: StandardBasis, lindbladian: Lindbladian, duration: float, 
@@ -235,13 +251,13 @@ class Gate(Process):
         # Use general t-dependent, non-commutating Lindbladian method unless user specifies otherwise 
         if lindbladian_time_independent:
             # Major simplification for time-independent Lindbladians: Process matrix is simply e^{-L t}
-            process_matrix = scipy.linalg.expm(lindbladian.matrix_function(0) * duration)
+            process_matrix = scipy.linalg.expm(lindbladian.get_matrix(0) * duration)
             if projection:
                process_matrix = basis.project_superoperator(process_matrix, computational_indices) 
 
         elif lindbladian_commutes_at_later_times:
             # Lindbladian is time dependent but commutes with itself at later times: Integrate the lindbladian matrix forward in time from t = 0 to t = duration            
-            L_integral, err = quad_vec(lindbladian.matrix_function, 0., duration)
+            L_integral, err = quad_vec(lindbladian.get_matrix, 0., duration)
             process_matrix = scipy.linalg.expm(L_integral)
             if projection:
                 process_matrix = basis.project_superoperator(process_matrix, computational_indices) 
@@ -357,7 +373,83 @@ class Gate(Process):
 #         """Build a gate from the name of a unitary-gate function."""
 #         unitary_function = cls.get_unitary_function(name)
 #         return cls.from_unitary_function(basis, unitary_function, *args, **kwargs)
+def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
+                            levels_to_project: list[EnergyLevel] | None = None, full_basis: StandardBasis | None=None) -> tuple:
+    """ Function to parse user input for projection information. """
+    # Parse for states or levels to project 
+    if not states_to_project: 
+        if not levels_to_project: 
+            raise IonSimError("Projection dictionary must include levels or states to project out. Received keys: {projection_input.keys()}") 
 
+        # Extract states to project from levels, each state once even if it contains several of the levels
+        if full_basis is None:
+            raise IonSimError(f"Specify full Hilbert space basis if providing levels instead of states to project out.")
+        states_to_project = [s for s in full_basis.states if any(l in s.components for l in levels_to_project)]
+
+    # Build basis or retrieve 
+    if reduced_basis is None:
+        # Build reduced basis from full basis + projection states 
+        if full_basis is None:
+            raise IonSimError(f"Specify full Hilbert space basis if not providing reduced basis.")
+        reduced_basis = full_basis.build_subspace_basis_from_states_to_project(states_to_project)
+
+    # A StandardBasis is a product of levels, so removing an arbitrary set of states can leave a subspace it cannot represent. The
+    # reduced basis must have one state per remaining state; otherwise the process matrix would not match the basis it is stored in.
+    if full_basis is not None:
+        remaining_states = len(full_basis.states) - len(states_to_project)
+        if len(reduced_basis.states) != remaining_states:
+            raise IonSimError(f"Projecting out {len(states_to_project)} states leaves {remaining_states} states, but the reduced basis has "
+                              f"{len(reduced_basis.states)}. A StandardBasis is a product of levels, so the states to project out must "
+                              f"correspond to whole levels of the degrees of freedom. Use levels_to_project to project out such levels.")
+    return (reduced_basis, states_to_project)
+
+def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list):
+    """ Raise an error unless one initial state is given for each DoF to trace out, each of these DoFs is in the basis once, and
+        each initial density matrix is Hermitian. """
+    if not initial_states:
+        raise IonSimError('Initial states must be given for the degrees of freedom to trace out.')
+    if len(dofs_to_trace_out) != len(initial_states):
+        raise IonSimError(f'Received {len(initial_states)} initial states for {len(dofs_to_trace_out)} degrees of freedom to trace out.')
+
+    basis_dofs = set(basis.degrees_of_freedom)
+    seen = set()
+    for dof in dofs_to_trace_out:
+        if dof not in basis_dofs:
+            raise IonSimError(f'Degree of freedom to trace out {dof} is not in the basis.')
+        if dof in seen:
+            raise IonSimError(f'Degree of freedom to trace out {dof} was specified more than once.')
+        seen.add(dof)
+
+    for dof, initial_state in zip(dofs_to_trace_out, initial_states):
+        if np.ndim(initial_state) == 2 and not np.allclose(initial_state, np.conj(initial_state).T, rtol=0, atol=NUMERICAL_EQUIVALENCE_THRESHOLD):
+            raise IonSimError(f'Initial density matrix of the degree of freedom to trace out {dof} is not Hermitian.')
+
+def _kraus_operators(basis: StandardBasis, V: Matrix, dofs_to_trace_out: list[DegreeOfFreedom]):
+    """ The Kraus operators e^dagger V of a map V into the basis, one for each basis state e of the DoFs to trace out."""
+    dims = [len(dof.energy_levels) for dof in basis.degrees_of_freedom]
+    traced = [i for i, dof in enumerate(basis.degrees_of_freedom) if any(dof is other for other in dofs_to_trace_out)]
+    tensor = np.moveaxis(V.reshape(*dims, V.shape[1]), traced, range(len(traced)))
+    return tensor.reshape(int(np.prod([dims[i] for i in traced])), -1, V.shape[1])
+
+def _determine_projection_components(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
+                                    levels_to_project: list[EnergyLevel] | None=None, basis: StandardBasis | None=None, dofs_to_trace_out: list[DegreeOfFreedom] | None = None):
+    """ Organizes the projection input arguments/components. Calls a parsing function to ensure all the necessary information is included."""
+    projection = reduced_basis or states_to_project or levels_to_project
+    if projection:
+        reduced_basis, states_to_project = _parse_projection_input(reduced_basis, states_to_project, levels_to_project, basis)
+        unwanted_state_indices = {basis.states.index(state) for state in states_to_project}
+        computational_indices = [i for i in range(len(basis.states)) if i not in unwanted_state_indices] 
+        if dofs_to_trace_out is not None:
+            raise NotImplementedError("Tracing out DOFs & projecting out states is not yet supported in this function.")
+    else:
+        unwanted_state_indices = set()
+        computational_indices = []
+        if dofs_to_trace_out is None:
+            reduced_basis = basis
+        else:
+            reduced_basis = StandardBasis([dof for dof in basis.degrees_of_freedom if dof not in dofs_to_trace_out])
+
+    return projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices
 
 def _constant_process_matrix_function(process_matrix: Matrix, index: int) -> Callable:
     """ A function with no arguments returning a fixed gate's process matrix (for circuit process matrix functions) """
@@ -465,7 +557,6 @@ class Circuit(Process):
 
         return np.array(outcome_probabilities)
 
-#<<<<<<< HEAD
     def build_outcome_probability_function(self, initial_state: State, outcome_operator: Operator) -> Callable:
         """ Returns a function that returns an outcome probability as a function of circuit model parameters """  
         def outcome_probability_function(**kwargs):
@@ -515,7 +606,6 @@ def predict_outcome_probabilities_from_process_matrix(initial_state: State, proc
     propagated_state = initial_state.propagate_using_process_matrix(process_matrix)
     return (outcome_matrix @ propagated_state.supervector).real  
 
-#<<<<<<< HEAD
 
 class GateProcessMatrixCache:
     """ Least-recently-used cache of gate process matrices, keyed by gate function and argument values.
@@ -926,51 +1016,3 @@ class Circuit_Process_Matrix_Function():
         if len(outcome_labels) != n_outcomes:
             raise ValueError(f"Outcome labels has {len(outcome_labels)} instead of {n_outcomes}.")
         return {i: {j: {label: hess[i][j][k] for k, label in enumerate(outcome_labels)} for j in wrt} for i in wrt}
-
-
-
-def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
-                            levels_to_project: list[EnergyLevel] | None = None, full_basis: StandardBasis | None=None) -> tuple:
-    """ Function to parse user input for projection information. """
-    # Parse for states or levels to project 
-    if not states_to_project: 
-        if not levels_to_project: 
-            raise IonSimError("Projection dictionary must include levels or states to project out. Received keys: {projection_input.keys()}") 
-
-        # Extract states to project from levels 
-        states_to_project = []
-        if full_basis is None:
-            raise IonSimError(f"Specify full Hilbert space basis if providing levels instead of states to project out.")
-
-        for s in full_basis.states:
-            for l in levels_to_project:
-                if l in s.components:
-                    states_to_project.append(s)
-
-    # Build basis or retrieve 
-    if reduced_basis is None:
-        # Build reduced basis from full basis + projection states 
-        if full_basis is None:
-            raise IonSimError(f"Specify full Hilbert space basis if not providing reduced basis.")
-        reduced_basis = full_basis.build_subspace_basis_from_states_to_project(states_to_project)
-    return (reduced_basis, states_to_project)
-
-def _determine_projection_components(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
-                                    levels_to_project: list[EnergyLevel] | None=None, basis: StandardBasis | None=None, dofs_to_trace_out: list[DegreeOfFreedom] | None = None):
-    """ Organizes the projection input arguments/components. Calls a parsing function to ensure all the necessary information is included."""
-    projection = reduced_basis or states_to_project or levels_to_project
-    if projection:
-        reduced_basis, states_to_project = _parse_projection_input(reduced_basis, states_to_project, levels_to_project, basis)
-        unwanted_state_indices = {basis.states.index(state) for state in states_to_project}
-        computational_indices = [i for i in range(len(basis.states)) if i not in unwanted_state_indices] 
-        if dofs_to_trace_out is not None:
-            raise NotImplementedError("Tracing out DOFs & projecting out states is not yet supported in this function.")
-    else:
-        unwanted_state_indices = set()
-        computational_indices = []
-        if dofs_to_trace_out is None:
-            reduced_basis = basis
-        else:
-            reduced_basis = StandardBasis([dof for dof in basis.degrees_of_freedom if dof not in dofs_to_trace_out])
-
-    return projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices
