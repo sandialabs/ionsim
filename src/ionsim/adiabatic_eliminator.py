@@ -168,10 +168,7 @@ def adiabatically_eliminate(hamiltonian: Hamiltonian, levels_to_eliminate: list[
                 model stiff. Dropped terms are reported in dropped_fast_terms.
 
         Returns:
-            AdiabaticEliminationResult. To simulate the reduced model, e.g.
-                Lindbladian(result.hamiltonian, result.dissipator).evolve_density_matrix(rho0, duration, time_evals, **solver_options)
-            or State.propagate_using_master_equation(..., representation='density_matrix'); the effective model can
-            contain fast terms (e.g. cross terms of Raman beams near twice the qubit frequency), see rwa_rate_cutoff.
+            AdiabaticEliminationResult. 
     """
     if oscillating_shifts not in OSCILLATING_SHIFT_OPTIONS:
         raise IonSimError(f"oscillating_shifts must be one of {OSCILLATING_SHIFT_OPTIONS}, got {oscillating_shifts!r}.")

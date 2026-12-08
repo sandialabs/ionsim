@@ -541,6 +541,11 @@ class Lindbladian:
         elif self.dissipator and self.hamiltonian is None:
             return self.dissipator.size**2
 
+    @property
+    def dimension(self) -> int:
+        """ Dimension N of the Hilbert space (the density matrix is N x N). """
+        return self.hamiltonian.size if self.hamiltonian else self.dissipator.size
+
     @cached_property
     def build_matrix_function(self) -> Callable:
         """ Lindbladian matrix function L(t), corresponding to an N^2 x N^2 superoperator at time t. """
@@ -596,90 +601,85 @@ class Lindbladian:
         dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
         return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
 
-    @property
-    def dimension(self) -> int:
-        """ Dimension N of the Hilbert space (the density matrix is N x N). """
-        return self.hamiltonian.size if self.hamiltonian else self.dissipator.size
+ #    def evolve_density_matrix(self, initial_density_matrix: Matrix, duration: float, time_evals: Vector | None = None,
+ #                              **solver_options):
+ #        """ Evolve a density matrix by solving the time-dependent Lindblad master equation in matrix form,
+ #
+ #                d rho / dt = -i [H(t), rho] + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } ),
+ #
+ #            without building the N^2 x N^2 superoperator: each step costs O(N^3) per term (O(N^4) for the superoperator's
+ #            matrix-vector product) and memory is O(N^2). The same equation as evolve_supervector, so results agree to
+ #            solver tolerance.
+ #
+ #            solver_options: ode_solver and its options (see custom_math.solve_ode). Explicit solvers suit this form (e.g.
+ #                ode_solver='solve_ivp', method='DOP853', or 'zvode' with method='adams'); for stiff problems prefer
+ #                evolve_supervector, whose Jacobian (the superoperator) the implicit solvers use.
+ #        """
+ #        n = self.dimension
+ #        rho0 = initial_density_matrix.toarray() if hasattr(initial_density_matrix, 'toarray') else np.asarray(initial_density_matrix)
+ #        if rho0.shape != (n, n):
+ #            raise IonSimError(f"The initial density matrix must be {n} x {n}, got shape {rho0.shape}.")
+ #        times, vectors = solve_ode(self.density_matrix_right_hand_side, rho0.astype(complex).ravel(), duration, time_evals,
+ #                                   **solver_options)
+ #        return times, [np.asarray(vector).reshape(n, n) for vector in vectors]
 
-    def evolve_density_matrix(self, initial_density_matrix: Matrix, duration: float, time_evals: Vector | None = None,
-                              **solver_options):
-        """ Evolve a density matrix by solving the time-dependent Lindblad master equation in matrix form,
-
-                d rho / dt = -i [H(t), rho] + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } ),
-
-            without building the N^2 x N^2 superoperator: each step costs O(N^3) per term (O(N^4) for the superoperator's
-            matrix-vector product) and memory is O(N^2). The same equation as evolve_supervector, so results agree to
-            solver tolerance.
-
-            solver_options: ode_solver and its options (see custom_math.solve_ode). Explicit solvers suit this form (e.g.
-                ode_solver='solve_ivp', method='DOP853', or 'zvode' with method='adams'); for stiff problems prefer
-                evolve_supervector, whose Jacobian (the superoperator) the implicit solvers use.
-        """
-        n = self.dimension
-        rho0 = initial_density_matrix.toarray() if hasattr(initial_density_matrix, 'toarray') else np.asarray(initial_density_matrix)
-        if rho0.shape != (n, n):
-            raise IonSimError(f"The initial density matrix must be {n} x {n}, got shape {rho0.shape}.")
-        times, vectors = solve_ode(self.density_matrix_right_hand_side, rho0.astype(complex).ravel(), duration, time_evals,
-                                   **solver_options)
-        return times, [np.asarray(vector).reshape(n, n) for vector in vectors]
-
-    @cached_property
-    def density_matrix_right_hand_side(self) -> Callable:
-        """ f(t, y) = d rho / dt for the row-major flattened density matrix y (see evolve_density_matrix).
-
-            Lindblad operators with a single group, L(t) = c(t) L_0 (LindbladOperatorParts.is_single_group, e.g. one decay
-            path), are precomputed: unmodulated ones are static (|c(t)| = |prefactor|), and modulated ones are scaled by
-            |prefactor f(t)|^2 at each time. The other operators (e.g. coherent decay channels in a rotating frame, or a
-            modulated drive and its adjoint) are evaluated at each time.
-        """
-        n = self.dimension
-        get_hamiltonian = self.hamiltonian.get_matrix if self.hamiltonian else None
-        static_operators, modulated_operators, time_dependent_operators = [], [], []
-        static_LdL = None
-        for parts in (self.dissipator.lindblad_operator_parts if self.dissipator else []):
-            if not parts.groups:
-                continue
-            if parts.is_single_group:
-                modulation, _, matrix = parts.groups[0]
-                L = parts.prefactor * (matrix if self.dissipator.sparse else matrix.toarray())
-                Ld = L.conj().T
-                if modulation is None:
-                    static_operators.append((L, Ld))
-                    static_LdL = Ld @ L if static_LdL is None else static_LdL + Ld @ L
-                else:
-                    modulated_operators.append((modulation, L, Ld, Ld @ L))
-            else:
-                time_dependent_operators.append(parts)
-
-        def right_hand_side(t: float, y: Vector) -> Vector:
-            rho = y.reshape(n, n)
-            drho = np.zeros((n, n), dtype=complex)
-            if get_hamiltonian is not None:
-                H = get_hamiltonian(t)
-                drho += -1j * (_left_multiply(H, rho) - _right_multiply(rho, H.conj().T))
-            for L, Ld in static_operators:
-                drho += _right_multiply(_left_multiply(L, rho), Ld)
-            if static_LdL is not None:
-                drho -= 0.5 * (_left_multiply(static_LdL, rho) + _right_multiply(rho, static_LdL))
-            for modulation, L, Ld, LdL in modulated_operators:
-                weight = abs(modulation(t))**2
-                drho += weight * (_right_multiply(_left_multiply(L, rho), Ld)
-                                  - 0.5 * (_left_multiply(LdL, rho) + _right_multiply(rho, LdL)))
-            for parts in time_dependent_operators:
-                L = parts.matrix(t)
-                Ld = L.conj().T
-                LdL = Ld @ L
-                drho += _right_multiply(_left_multiply(L, rho), Ld) - 0.5 * (_left_multiply(LdL, rho) + _right_multiply(rho, LdL))
-            return drho.ravel()
-
-        return right_hand_side
-
-
-def _left_multiply(A: AnyMatrix, rho: np.ndarray) -> np.ndarray:
-    """ A @ rho as a dense array, for dense or sparse A. """
-    return np.asarray(A @ rho)
-
-
-def _right_multiply(rho: np.ndarray, A: AnyMatrix) -> np.ndarray:
-    """ rho @ A as a dense array, for dense or sparse A (computed as (A^T rho^T)^T to keep sparse products sparse-dense). """
-    return np.asarray(A.T @ rho.T).T
+ #    @cached_property
+ #    def density_matrix_right_hand_side(self) -> Callable:
+ #        """ f(t, y) = d rho / dt for the row-major flattened density matrix y (see evolve_density_matrix).
+ #
+ #            Lindblad operators with a single group, L(t) = c(t) L_0 (LindbladOperatorParts.is_single_group, e.g. one decay
+ #            path), are precomputed: unmodulated ones are static (|c(t)| = |prefactor|), and modulated ones are scaled by
+ #            |prefactor f(t)|^2 at each time. The other operators (e.g. coherent decay channels in a rotating frame, or a
+ #            modulated drive and its adjoint) are evaluated at each time.
+ #        """
+ #        n = self.dimension
+ #        get_hamiltonian = self.hamiltonian.get_matrix if self.hamiltonian else None
+ #        static_operators, modulated_operators, time_dependent_operators = [], [], []
+ #        static_LdL = None
+ #        for parts in (self.dissipator.lindblad_operator_parts if self.dissipator else []):
+ #            if not parts.groups:
+ #                continue
+ #            if parts.is_single_group:
+ #                modulation, _, matrix = parts.groups[0]
+ #                L = parts.prefactor * (matrix if self.dissipator.sparse else matrix.toarray())
+ #                Ld = L.conj().T
+ #                if modulation is None:
+ #                    static_operators.append((L, Ld))
+ #                    static_LdL = Ld @ L if static_LdL is None else static_LdL + Ld @ L
+ #                else:
+ #                    modulated_operators.append((modulation, L, Ld, Ld @ L))
+ #            else:
+ #                time_dependent_operators.append(parts)
+ #
+ #        def right_hand_side(t: float, y: Vector) -> Vector:
+ #            rho = y.reshape(n, n)
+ #            drho = np.zeros((n, n), dtype=complex)
+ #            if get_hamiltonian is not None:
+ #                H = get_hamiltonian(t)
+ #                drho += -1j * (_left_multiply(H, rho) - _right_multiply(rho, H.conj().T))
+ #            for L, Ld in static_operators:
+ #                drho += _right_multiply(_left_multiply(L, rho), Ld)
+ #            if static_LdL is not None:
+ #                drho -= 0.5 * (_left_multiply(static_LdL, rho) + _right_multiply(rho, static_LdL))
+ #            for modulation, L, Ld, LdL in modulated_operators:
+ #                weight = abs(modulation(t))**2
+ #                drho += weight * (_right_multiply(_left_multiply(L, rho), Ld)
+ #                                  - 0.5 * (_left_multiply(LdL, rho) + _right_multiply(rho, LdL)))
+ #            for parts in time_dependent_operators:
+ #                L = parts.matrix(t)
+ #                Ld = L.conj().T
+ #                LdL = Ld @ L
+ #                drho += _right_multiply(_left_multiply(L, rho), Ld) - 0.5 * (_left_multiply(LdL, rho) + _right_multiply(rho, LdL))
+ #            return drho.ravel()
+ #
+ #        return right_hand_side
+ #
+ #
+ #def _left_multiply(A: AnyMatrix, rho: np.ndarray) -> np.ndarray:
+ #    """ A @ rho as a dense array, for dense or sparse A. """
+ #    return np.asarray(A @ rho)
+ #
+ #
+ #def _right_multiply(rho: np.ndarray, A: AnyMatrix) -> np.ndarray:
+ #    """ rho @ A as a dense array, for dense or sparse A (computed as (A^T rho^T)^T to keep sparse products sparse-dense). """
+ #    return np.asarray(A.T @ rho.T).T
