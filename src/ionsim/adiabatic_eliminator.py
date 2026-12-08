@@ -144,6 +144,7 @@ class AdiabaticEliminator:
         self._rwa_rate_cutoff = rwa_rate_cutoff
 
         # Run the numerical elimination routine 
+        # 1. Split basis into kept and eliminated basis states  
         self._partition_basis()
         self._set_rate_tolerance()
         self._read_hamiltonian()

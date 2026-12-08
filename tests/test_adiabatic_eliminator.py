@@ -28,8 +28,6 @@ from ionsim.ionsim_error import IonSimError
 TPI = 2. * np.pi
 X, Y, Z = np.eye(3)
 
-
-
 def evolve(lindbladian, rho0, times):
     """ Density matrices at the given times, from the vectorized master equation. """
     ode_options = {'ode_solver': 'zvode', 'rtol': 1e-7, 'atol': 1e-10}
