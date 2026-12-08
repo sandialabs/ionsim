@@ -10,7 +10,7 @@
 import unittest
 import numpy as np
 from ionsim.basis import StandardBasis
-from ionsim.operators import CouplingOperator
+from ionsim.operators import CouplingOperator, EnergyShiftOperator
 from ionsim.named_operators import Pauli
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.hamiltonian import Hamiltonian
@@ -40,6 +40,37 @@ class TestHamiltonian(unittest.TestCase):
         expected_shape = (self.hamiltonian.size, self.hamiltonian.size)
         self.assertEqual(H0.shape, expected_shape)
         self.assertTrue(np.all(np.isfinite(H0)))
+
+    def test_action_matches_matrix(self):
+        """Test that applying the Hamiltonian to a wavefunction, or to the columns of a matrix, equals multiplying by its matrix.
+        Incorporates Hermitian, sparse or dense, zero and nonzero oscillation rates, overlapping couplings, real and complex coupling
+        modulation, a modulated energy shift and a prefactor, unmodulated couplings beside a modulated energy shift, and a
+        Hamiltonian with no couplings."""
+        spin_a, spin_b = self.basis.degrees_of_freedom
+        omega = spin_a.energy_levels[1].energy - spin_a.energy_levels[0].energy
+        frame_energies = [-1 * state.energy + 2*np.pi*5e4 * i for i, state in enumerate(self.basis.states)]  # offsets make H0 nonzero
+        mod, other_mod = lambda t: np.cos(2*np.pi*1e5 * t), lambda t: np.exp(1j * 2*np.pi*2e5 * t)
+        coupling = lambda strength, detuning, dof, mod=None: CouplingOperator.from_matrix(self.basis, strength * Pauli.plus, omega + detuning, [dof], mod)
+        shift = EnergyShiftOperator.from_matrix(self.basis, 2*np.pi*3e4 * Pauli.Z, [spin_b], mod)
+        operator_lists = [
+            [shift],
+            [coupling(1e5, 1e6, spin_a, mod), coupling(2e5, 0., spin_b, other_mod), coupling(3e5, -1e6, spin_a), shift],
+            [coupling(1e5, 1e6, spin_a), coupling(3e5, -1e6, spin_b), shift],  # unmodulated couplings beside a modulated energy shift
+        ]
+        rng = np.random.default_rng(0)
+        wavefunction, matrix = rng.normal(size=4) + 1j * rng.normal(size=4), rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
+        for i, operators in enumerate(operator_lists):
+            for sparse in [False, True]:
+                hamiltonian = Hamiltonian(self.basis, operators, frame_energies, sparse=sparse, prefactor=0.7)
+                for t in [0., 1.3e-6]:
+                    with self.subTest(operators=i, sparse=sparse, t=t):
+                        H = hamiltonian.get_matrix(t).toarray() if sparse else hamiltonian.get_matrix(t)
+                        assert_array_close(H, H.conj().T, rtol=0, atol=1e-8)
+                        if i == 0:  # no couplings: H(t) = prefactor (diag(E_s + frame energy_s) + f(t) S), from the definition
+                            H0 = np.diag([state.energy + frame for state, frame in zip(self.basis.states, frame_energies)])
+                            assert_array_close(H, 0.7 * (H0 + mod(t) * shift.static_matrix), rtol=1e-12, atol=1e-8)
+                        assert_array_close(hamiltonian.right_multiply_by(wavefunction, t), H @ wavefunction, rtol=1e-12, atol=1e-8)
+                        assert_array_close(hamiltonian.right_multiply_by(matrix, t), H @ matrix, rtol=1e-12, atol=1e-8)
 
     def test_evolve_wavefunction(self):
         """Test the evolution of a wavefunction."""

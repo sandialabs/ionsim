@@ -8,8 +8,11 @@
 #***************************************************************************************************
 
 import unittest
+import itertools
 import numpy as np
+from scipy.sparse import csr_matrix
 from ionsim.custom_math import slow_trapz_for_matrix, trapz_for_matrix, solve_time_evolution_equation
+from ionsim.ionsim_error import IonSimError
 from ionsim.testing import assert_array_close
 
 class TestCustomMath(unittest.TestCase):
@@ -54,6 +57,39 @@ class TestCustomMath(unittest.TestCase):
                 _, states = solve_time_evolution_equation(lambda t: np.array([[0, 1], [1, 0]]), np.array([1, 0], dtype=complex), times[-1], times,
                                                           ode_solver=ode_solver, rtol=1e-12, atol=1e-12)
                 assert_array_close(states, np.array([np.cos(times), -1j * np.sin(times)]).T, atol=1e-9)
+
+    def test_solvers_apply_the_action(self):
+        """With an action (y, t) -> A(t) y, odeintz and solve_ivp never form the matrix A(t), and zvode forms it only for its Jacobian.
+        Test that each solver gives the same states as the relevant (dense or sparse) matrix."""
+        times = np.linspace(0, 2, 5)
+        y0 = np.array([1, 0], dtype=complex)
+        A = lambda t: np.array([[0, np.cos(t)], [0.5, 1]])  # not symmetric, so a transposed matrix is detected
+        for ode_solver, matrix in itertools.product(['odeintz', 'solve_ivp', 'zvode'], [A, lambda t: csr_matrix(A(t))]):
+            with self.subTest(ode_solver=ode_solver, sparse=matrix is not A):
+                matrix_times = []
+                def recorded_matrix(t):
+                    matrix_times.append(t)
+                    return matrix(t)
+                _, expected = solve_time_evolution_equation(matrix, y0, times[-1], times, ode_solver=ode_solver)
+                _, states = solve_time_evolution_equation(recorded_matrix, y0, times[-1], times, ode_solver=ode_solver, apply=lambda y, t: A(t) @ y)
+                assert_array_close(states, expected, rtol=0, atol=1e-12)
+                self.assertGreater(np.abs(np.array(states)[-1] - y0).max(), 0.1)  # the state does change
+                if ode_solver != 'zvode':
+                    self.assertEqual(matrix_times, [])
+
+    def test_odeintz_raises_when_the_integration_stops_early(self):
+        """ Test that odeintz raises an error when it fails. """
+        A = lambda t: np.array([[1e4]])  # dy/dt = -1j A y, so y(t) = exp(-1j 1e4 t)
+        with self.assertRaises(IonSimError):
+            solve_time_evolution_equation(A, np.array([1], dtype=complex), 1., ode_solver='odeintz')
+        times = np.linspace(0, 1., 400)
+        _, states = solve_time_evolution_equation(A, np.array([1], dtype=complex), 1., times, ode_solver='odeintz')
+        assert_array_close(states[-1], np.exp(-1j * 1e4), rtol=0, atol=1e-3)
+
+    def test_odeintz_zero_duration(self):
+        """ An evolution of zero duration returns the initial state. """
+        _, states = solve_time_evolution_equation(lambda t: np.array([[0, 1], [1, 0]]), np.array([1, 0], dtype=complex), 0., ode_solver='odeintz')
+        assert_array_close(states[-1], np.array([1, 0]))
 
 if __name__ == '__main__':
     unittest.main()
