@@ -86,7 +86,7 @@ class Hamiltonian(MultiOperator):
     def terms(self) -> list[tuple]:
         """ H(t) = H0 + sum_k f_k(t) H0_shift_k + Hint(t) + Hint(t)^dagger, with Hint(t) = sum_k g_k(t) Hint_k o exp(-1j rate_k t)
             (o: elementwise product), as a list of terms (matrix, rate, modulation), from which get_matrix(),
-            apply() and apply_from_right() are all built. Hint_k^dagger has rate -rate_k^T and modulation conj(g_k).
+            right_multiply_by() and left_multiply_by() are all built. Hint_k^dagger has rate -rate_k^T and modulation conj(g_k).
         """
         sparse_H0, sparse_H0_shifts, sparse_Hints, sparse_rates = self.H0_H0Shifts_Hints_and_rates
         energy_shifts = [(H_shift, None, f) for H_shift, f in zip(sparse_H0_shifts, self.energy_shift_modulation_functions)]
@@ -96,12 +96,12 @@ class Hamiltonian(MultiOperator):
         return [(sparse_H0, None, None)] + energy_shifts + couplings + coupling_adjoints
 
     def evolve_wavefunction(self, initial_wavefunction: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
-        """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) applied by apply()."""
+        """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) psi computed by right_multiply_by()."""
         assert(self.size == len(initial_wavefunction))
         import time
         from icecream import ic
         start = time.perf_counter()
-        result = solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.apply, **kwargs)
+        result = solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.right_multiply_by, **kwargs)
         end = time.perf_counter()
         ic(f'Evolving wavefunction took {end-start} seconds.')
         return result

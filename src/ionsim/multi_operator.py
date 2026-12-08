@@ -181,9 +181,9 @@ class MultiOperator():
         coefficients = np.array([1. if f is None else f(t) for _, _, f in self.terms])
         return self.prefactor * entries.strengths * np.exp(-1j * entries.rates * t) * coefficients[entries.term_indices]
 
-    def apply(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
-        """ O(t) X, or O(t)^dagger X if adjoint, through the stored entries of the terms, for X a vector or a matrix whose first
-            axis is the basis index. Each entry (i, j, value) of O adds value * X[j] to row i of O X (for O^dagger X,
+    def right_multiply_by(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
+        """ O(t) X, or O(t)^dagger X if adjoint: the operator right-multiplied by X. Computed through the stored entries of the
+            terms, without forming the matrix, for X a vector or a matrix whose first axis is the basis index. Each entry (i, j, value) of O adds value * X[j] to row i of O X (for O^dagger X,
             conj(value) * X[i] to row j).
         """
         entries = self.coo_entries
@@ -193,9 +193,10 @@ class MultiOperator():
             return entries.sum_into_columns @ (values.conj() * X[entries.rows].T).T
         return entries.sum_into_rows @ (values * X[entries.columns].T).T
 
-    def apply_from_right(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
-        """ X O(t), or X O(t)^dagger if adjoint, through the stored entries of the terms, for X a vector (treated as a row
-            vector) or a matrix whose last axis is the basis index. Each entry (i, j, value) of O adds value * X[:, i] to
+    def left_multiply_by(self, X: Vector | Matrix, t: float, adjoint: bool = False) -> Vector | Matrix:
+        """ X O(t), or X O(t)^dagger if adjoint: the operator left-multiplied by X. Computed through the stored entries of the
+            terms, without forming the matrix, for X a vector (treated as a row vector) or a matrix whose last axis is the basis
+            index. Each entry (i, j, value) of O adds value * X[:, i] to
             column j of X O (for X O^dagger, conj(value) * X[:, j] to column i).
         """
         entries = self.coo_entries
