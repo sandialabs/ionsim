@@ -145,6 +145,8 @@ class AdiabaticEliminator:
             raise IonSimError(f"time_average_oscillating_shifts must be None, True or False, got {time_average_oscillating_shifts!r}.")
         if not isinstance(full_hamiltonian.basis, StandardBasis):
             raise IonSimError("Adiabatic elimination requires a Hamiltonian on a StandardBasis of energy eigenstates.")
+
+        # Set and store inputs 
         self._full_hamiltonian = full_hamiltonian
         self._levels_to_eliminate = list(levels_to_eliminate)
         self._full_dissipator = full_dissipator
@@ -152,6 +154,7 @@ class AdiabaticEliminator:
         self._time_average_oscillating_shifts = None if time_average_oscillating_shifts is None else bool(time_average_oscillating_shifts)
         self._rwa_rate_cutoff = rwa_rate_cutoff
 
+        # Run the numerical elimination routine 
         self._partition_basis()
         self._set_rate_tolerance()
         self._read_hamiltonian()
