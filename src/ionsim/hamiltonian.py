@@ -105,3 +105,12 @@ class Hamiltonian(MultiOperator):
         end = time.perf_counter()
         ic(f'Evolving wavefunction took {end-start} seconds.')
         return result
+
+    def adiabatically_eliminate(self, levels_to_eliminate: list, dissipator=None, **kwargs):
+        """ Adiabatically eliminate levels (e.g. far-detuned intermediate levels of a multi-photon transition).
+
+            Returns an AdiabaticEliminationResult with the effective Hamiltonian (and Dissipator, if one is given) on the
+            reduced product basis. See ionsim.adiabatic_eliminator.adiabatically_eliminate for the arguments and method.
+        """
+        from ionsim.adiabatic_eliminator import adiabatically_eliminate
+        return adiabatically_eliminate(self, levels_to_eliminate, dissipator, **kwargs)
