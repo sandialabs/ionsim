@@ -271,6 +271,7 @@ class AdiabaticEliminator:
         """ Split the basis into kept and eliminated states and build the reduced basis. Levels are matched by name in
             every AtomicStructure DOF; kept states are matched to the reduced basis by their components. Returns (full-basis
             indices of the kept states in reduced-basis order, full-basis indices of the eliminated states, reduced basis). """
+        # Check levels are consistent with basis and none are missing 
         if not levels_to_eliminate:
             raise IonSimError("Specify at least one level to eliminate.")
         names = {level.name for level in levels_to_eliminate}
@@ -280,16 +281,21 @@ class AdiabaticEliminator:
         if missing:
             raise IonSimError(f"Levels {missing} are not in any AtomicStructure degree of freedom of the basis.")
 
+        # Gather states that will be kept (P) vs. eliminated (Q) 
         eliminated_ids = {id(level) for level in eliminated_levels}
+        # Q: list of indices of eliminated states in the full basis 
         Q = [i for i, state in enumerate(basis.states) if any(id(c) in eliminated_ids for c in state.components)]
+        # kept is list of kept states in the full basis 
         kept = [i for i in range(len(basis.states)) if i not in set(Q)]
         if not kept:
             raise IonSimError("Eliminating these levels leaves no states in the reduced basis.")
 
+        # Build reduced subspace on P 
         reduced_basis = basis.build_subspace_basis_from_levels_to_project(eliminated_levels)
         if len(reduced_basis.states) != len(kept):
             raise IonSimError("The reduced basis must be the product basis of the kept levels; eliminating these levels does "
                               "not leave a product basis.")
+        # Build lookup table for states in the reduced basis by memory  
         lookup = {tuple(id(c) for c in state.components): index for index, state in enumerate(reduced_basis.states)}
         reduced_index = {}
         for i in kept:
@@ -297,6 +303,7 @@ class AdiabaticEliminator:
             if key not in lookup:
                 raise IonSimError(f"Kept state {basis.states[i].name} is not in the reduced basis.")
             reduced_index[i] = lookup[key]
+        # Return indices of kept states in the full basis, indices of eliminated states, and reduced basis: 
         return sorted(kept, key=lambda i: reduced_index[i]), Q, reduced_basis
 
     def _compute_frequency_resolution(self, hamiltonian: Hamiltonian, dissipator: Dissipator | None) -> float:
