@@ -10,18 +10,20 @@
 from __future__ import annotations
 
 import warnings
+from dataclasses import replace
 
 import numpy as np
 
 from ionsim.basis import StandardBasis
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.energy_level import EnergyEigenstate, EnergyLevel
-from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator
+from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator, Operator
 from ionsim.multi_operator import MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import SMALLEST_ENERGY_SCALE, RELATIVE_FREQUENCY_RESOLUTION
+from ionsim.custom_types import Matrix
 
 
 class AdiabaticEliminator:
@@ -101,8 +103,8 @@ class AdiabaticEliminator:
         # 3. Determine frequency resolution: rates closer than it are treated as equal
         self._frequency_resolution = self._compute_frequency_resolution(full_hamiltonian, full_dissipator)
 
-        # 4. Read the Hamiltonian: energies, terms among kept states, and couplings to eliminated states
-        energies, modulated_diagonals, unchanged_couplings, couplings_to_Q = self._read_hamiltonian(full_hamiltonian)
+        # 4. Read the Hamiltonian: energies, operators among kept states, and couplings to eliminated states
+        energies, unchanged_operators, couplings_to_Q = self._read_hamiltonian(full_hamiltonian)
 
         # 5. Read the dissipator: decay rates of eliminated states, scattering channels, and decay among kept states
         gammas, lindblad_channels, unchanged_lindblad = self._read_dissipator(full_dissipator)
@@ -113,7 +115,7 @@ class AdiabaticEliminator:
         # 7. Effective Hamiltonian: terms among kept states plus the second-order terms
         (self._effective_hamiltonian, self._light_shifts, self._time_averaged_oscillating_shifts,
          self._kept_oscillating_shifts, self._dropped_fast_terms) = self._build_effective_hamiltonian(
-            full_hamiltonian, energies, modulated_diagonals, unchanged_couplings, couplings_with_denominators)
+            full_hamiltonian, unchanged_operators, couplings_with_denominators)
 
         # 8. Effective dissipator: scattering through eliminated states plus decay among kept states
         (self._effective_dissipator, self._scattering_operators, self._dropped_counter_rotating_scattering_rate,
@@ -332,22 +334,18 @@ class AdiabaticEliminator:
             scales += [np.max(np.abs(operator.coo_entries.rates), initial=0.) for operator in dissipator.lindblad_operators]
         return RELATIVE_FREQUENCY_RESOLUTION * max(max(scales), SMALLEST_ENERGY_SCALE)
 
-    def _read_hamiltonian(self, hamiltonian: Hamiltonian) -> tuple[np.ndarray, dict, list, dict]:
-        """ Sort the Hamiltonian's stored entries, strength mod_function(t) e^{-i rate t} |row><column|, by the states they
-            connect. Returns
+    def _read_hamiltonian(self, hamiltonian: Hamiltonian) -> tuple[np.ndarray, list[Operator], dict]:
+        """ Read the Hamiltonian. Returns
                 energies: static diagonal (frame-shifted energies plus static shifts) of the full basis,
-                modulated_diagonals: id(mod_function) -> (mod_function, diagonal vector on the reduced basis), the modulated
-                    energy shifts of kept states,
-                unchanged_couplings: (reduced row, reduced column, strength, rate, mod_function) for the couplings among
-                    kept states, which the elimination leaves unchanged; reduced row < reduced column (the Hamiltonian adds
-                    the Hermitian conjugate),
+                unchanged_operators: the input's coupling and energy-shift operators restricted to the kept states, in the
+                    reduced basis, with their elements and modulation functions as given; the elimination leaves them
+                    unchanged,
                 couplings_to_Q: q -> list of (p, v, w), the couplings <q|H|p> = v e^{-iwt} from kept states p to eliminated
-                    states q (notation of the class docstring). """
-        basis, reduced_index = hamiltonian.basis, self._full_to_reduced_basis_index_map
-        P_set, Q_set = set(self._P), set(self._Q)
+                    states q (notation of the class docstring), read from the stored entries, strength mod_function(t)
+                    e^{-i rate t} |row><column|, which include the Hermitian conjugates. """
+        basis, reduced_states = hamiltonian.basis, self._reduced_basis.states
+        Q_set = set(self._Q)
         static_diagonal = np.zeros(len(basis.states), dtype=complex)
-        modulated_diagonals = {}
-        unchanged_couplings = []
         couplings_to_Q = {q: [] for q in self._Q}
         for row, column, strength, rate, mod_function in _stored_entries(hamiltonian):
             if row == column:
@@ -358,24 +356,29 @@ class AdiabaticEliminator:
                     static_diagonal[row] += strength
                 elif row in Q_set:
                     raise NotImplementedError("Modulated energy shifts of eliminated states are not supported (CW only).")
-                else:
-                    _, diagonal = modulated_diagonals.setdefault(id(mod_function),
-                                                                 (mod_function, np.zeros(len(self._P), dtype=complex)))
-                    diagonal[reduced_index[row]] += strength
-            elif row in P_set and column in P_set:
-                reduced_row, reduced_column = reduced_index[row], reduced_index[column]
-                if reduced_row < reduced_column:   # the entry at (column, row) is its Hermitian conjugate
-                    unchanged_couplings.append((reduced_row, reduced_column, strength, rate, mod_function))
             elif row in Q_set and column in Q_set:
                 raise NotImplementedError(f"Couplings among eliminated states ({basis.states[row].name} <-> "
                                           f"{basis.states[column].name}) are not supported; this needs the resolvent of "
                                           f"the eliminated block.")
-            else:
+            elif row in Q_set or column in Q_set:
                 if mod_function is not None:
                     raise NotImplementedError("Modulated couplings to eliminated states are not supported (CW drives only).")
                 if row in Q_set:  # <q|H|p> = v e^{-iwt} with q = row, p = column; the entry <p|H|q> is its Hermitian conjugate
                     couplings_to_Q[row].append((column, strength, rate))
-        return np.real(static_diagonal), modulated_diagonals, unchanged_couplings, couplings_to_Q
+
+        # Elements between kept states, moved to the reduced basis. The Hamiltonian built from them adds the Hermitian
+        # conjugates of the couplings as the input Hamiltonian does; oscillation rates are bare, so the frame does not enter.
+        reduced_state_of = {basis.states[p]: reduced_states[a] for p, a in self._full_to_reduced_basis_index_map.items()}
+        unchanged_operators = []
+        for operator in hamiltonian.coupling_operators + hamiltonian.energy_shift_operators:
+            elements = [replace(element, row_state=reduced_state_of[element.row_state],
+                                column_state=reduced_state_of[element.column_state],
+                                strength=hamiltonian.prefactor * element.strength)
+                        for element in operator.elements
+                        if element.row_state in reduced_state_of and element.column_state in reduced_state_of]
+            if elements:
+                unchanged_operators.append(replace(operator, basis=self._reduced_basis, elements=elements))
+        return np.real(static_diagonal), unchanged_operators, couplings_to_Q
 
     def _read_dissipator(self, dissipator: Dissipator | None) -> tuple[np.ndarray, list, list]:
         """ Sort the dissipator's stored entries. Each Lindblad element decay_amplitude e^{-i rate t} |g><e| is the decay of
@@ -452,8 +455,8 @@ class AdiabaticEliminator:
                           f"{self._validity_threshold}; second-order results may be inaccurate.", stacklevel=3)
         return couplings_with_denominators, float(max_ratio)
 
-    def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, energies: np.ndarray, modulated_diagonals: dict,
-                                     unchanged_couplings: list, couplings_with_denominators: dict) -> tuple:
+    def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator],
+                                     couplings_with_denominators: dict) -> tuple:
         """ H_eff (class docstring). Returns (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept
             oscillating shifts, dropped fast terms). """
         reduced_basis, reduced_states = self._reduced_basis, self._reduced_basis.states
@@ -462,10 +465,11 @@ class AdiabaticEliminator:
         resolution = self._frequency_resolution
         validity_threshold, rwa_rate_cutoff = self._validity_threshold, self._rwa_rate_cutoff
         time_average_oscillating_shifts = self._time_average_oscillating_shifts
-        output_operators = []
+        output_operators = list(unchanged_operators)
 
-        # Second-order terms of H_eff (class docstring), summed per (reduced row, reduced column, rate) with row <= column.
-        term_rates = []  # reference rates (see _reference_rate)
+        # Second-order terms of H_eff (class docstring), summed per (reduced row, reduced column, bare rate) with row <= column.
+        # The bare rate is the rate without the frame, w_k - w_l - (f_row - f_column), as a Coupling stores it.
+        bare_rates = []  # reference rates (see _reference_rate)
         second_order_terms = {}
         for q, terms in couplings_with_denominators.items():
             for p_l, v_l, w_l, D_l in terms:            # bra side: <p_l| V^dagger |q>
@@ -474,22 +478,27 @@ class AdiabaticEliminator:
                     if row > column:
                         continue  # the conjugate (p_k, p_l) term is generated by the swapped pair
                     amplitude = 0.5 * np.conj(v_l) * v_k * (1. / D_k + 1. / np.conj(D_l))
-                    key = (row, column, _reference_rate(w_k - w_l, term_rates, resolution))
+                    bare_rate = w_k - w_l - (reduced_frame[row] - reduced_frame[column])
+                    key = (row, column, _reference_rate(bare_rate, bare_rates, resolution))
                     second_order_terms[key] = second_order_terms.get(key, 0.) + amplitude
 
-        # Sort them into light shifts, oscillating shifts, couplings and dropped fast terms.
+        # Sort them into light shifts, oscillating shifts, couplings and dropped fast terms. For a diagonal term the bare
+        # rate is the rate in the frame.
         light_shifts = np.zeros(n_kept)
-        couplings = list(unchanged_couplings)  # (reduced row, reduced column, strength, rate, mod_function), row < column
+        second_order_couplings = {}  # bare rate -> list of Coupling, one CouplingOperator each
         time_averaged_oscillating_shifts, kept_oscillating_shifts, dropped_fast_terms = [], [], []
-        for (row, column, rate), amplitude in second_order_terms.items():
+        for (row, column, bare_rate), amplitude in second_order_terms.items():
             if abs(amplitude) < SMALLEST_ENERGY_SCALE:
                 continue
+            rate = bare_rate + reduced_frame[row] - reduced_frame[column]  # in the frame
             if rwa_rate_cutoff is not None and abs(rate) > rwa_rate_cutoff:
                 if row != column or rate > 0.:  # report each diagonal c.c. pair once
                     dropped_fast_terms.append((reduced_states[row], reduced_states[column], amplitude, rate))
                 continue
             if row != column:
-                couplings.append((row, column, amplitude, rate, None))
+                second_order_couplings.setdefault(bare_rate, []).append(Coupling(
+                    row_state=reduced_states[row], column_state=reduced_states[column], strength=amplitude,
+                    oscillation_rate=bare_rate))
             elif abs(rate) <= resolution:
                 light_shifts[row] += np.real(amplitude)
             elif rate > 0.:  # the term at -rate is its complex conjugate
@@ -500,11 +509,13 @@ class AdiabaticEliminator:
                     time_averaged_oscillating_shifts.append((reduced_states[row], amplitude, rate, epsilon))
                 else:
                     kept_oscillating_shifts.append((reduced_states[row], amplitude, rate, epsilon))
-                    vector = np.zeros(n_kept)
-                    vector[row] = 2. * abs(amplitude)
-                    output_operators.append(EnergyShiftOperator.from_vector(
-                        reduced_basis, vector, modulation_function=_cosine(rate, np.angle(amplitude))))
+                    shift = EnergyShift.from_state(reduced_states[row], 2. * abs(amplitude))
+                    output_operators.append(EnergyShiftOperator(reduced_basis, [shift], _cosine(rate, np.angle(amplitude))))
         light_shifts.flags.writeable = False
+        for couplings in second_order_couplings.values():
+            output_operators.append(CouplingOperator(reduced_basis, couplings))
+        if np.any(np.abs(light_shifts) > SMALLEST_ENERGY_SCALE):
+            output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, light_shifts))
 
         large = [term for term in time_averaged_oscillating_shifts if term[3] > validity_threshold]
         if large:
@@ -512,33 +523,6 @@ class AdiabaticEliminator:
             warnings.warn(f"Adiabatic elimination: {len(large)} time-averaged oscillating shift(s) have 2|a| / w above "
                           f"validity_threshold {validity_threshold} (largest {worst[3]:.3g}, {worst[0].name} at "
                           f"w = {worst[2]:.4g} rad/s); time_average_oscillating_shifts=None or False keeps them.", stacklevel=3)
-
-        # Energy shifts of kept states: the static shifts of the input (the reduced Hamiltonian adds its own H0) plus the
-        # light shifts, and the modulated shifts of the input.
-        H0_diagonal = np.real(np.asarray(hamiltonian.H0_H0Shifts_Hints_and_rates[0].diagonal()).ravel())
-        static_shifts = (energies - H0_diagonal)[self._P]
-        static_shifts[np.abs(static_shifts) <= SMALLEST_ENERGY_SCALE] = 0.
-        if np.any(np.abs(static_shifts + light_shifts) > SMALLEST_ENERGY_SCALE):
-            output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, static_shifts + light_shifts))
-        for mod_function, diagonal in modulated_diagonals.values():
-            if np.any(np.abs(diagonal) > SMALLEST_ENERGY_SCALE):
-                output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, np.real(diagonal),
-                                                                        modulation_function=mod_function))
-
-        # Couplings among kept states (unchanged and second order): one CouplingOperator per (mod_function, bare rate), as a
-        # CouplingOperator has a single rate and modulation function; equal (row, column) are summed.
-        coupling_rates = []  # reference rates (see _reference_rate)
-        coupling_strengths = {}  # (mod_function, bare rate) -> {(row, column): strength}
-        for row, column, strength, rate, mod_function in couplings:
-            bare_rate = _reference_rate(rate - (reduced_frame[row] - reduced_frame[column]), coupling_rates, resolution)
-            strengths = coupling_strengths.setdefault((mod_function, bare_rate), {})
-            strengths[(row, column)] = strengths.get((row, column), 0.) + strength
-        for (mod_function, bare_rate), strengths in coupling_strengths.items():
-            elements = [Coupling(row_state=reduced_states[row], column_state=reduced_states[column], strength=strength,
-                                 oscillation_rate=bare_rate) for (row, column), strength in strengths.items()
-                        if abs(strength) >= SMALLEST_ENERGY_SCALE]
-            if elements:
-                output_operators.append(CouplingOperator(reduced_basis, elements, mod_function))
 
         effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame, hamiltonian.sparse)
         return (effective_hamiltonian, light_shifts, time_averaged_oscillating_shifts, kept_oscillating_shifts,
