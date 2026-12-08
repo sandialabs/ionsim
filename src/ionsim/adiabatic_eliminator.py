@@ -107,9 +107,9 @@ class AdiabaticEliminator:
         max_secular_ratio: max ||L_i|| ||L_j|| / |nu_i - nu_j| over the photon-frequency groups of each input Lindblad
             operator; the small parameter of keeping them as separate operators.
 
-        Queries for a kept state (a state of reduced_basis, the same state of the full basis, or its index): light_shift,
-        differential_light_shift, scattering_rate, rayleigh_scattering_rate, raman_scattering_rate and
-        elastic_dephasing_rate.
+        Queries for kept states (a state of reduced_basis, the same state of the full basis, or its index):
+            light_shift_of_state, differential_light_shift_between_states, scattering_rate_of_state,
+            rayleigh_scattering_rate_of_state, raman_scattering_rate_of_state and elastic_dephasing_rate_between_states.
 
         The inputs are available as full_hamiltonian, levels_to_eliminate, full_dissipator, validity_threshold,
         time_average_oscillating_shifts and rwa_rate_cutoff; rate_tolerance is the numerical tolerance used for rates.
@@ -274,7 +274,7 @@ class AdiabaticEliminator:
     # ---- Scattering and light-shift queries ----
     # Each accepts a kept state as a state of reduced_basis, the same state of the full basis (an element of
     # kept_states), or its index in reduced_basis.
-    def _index(self, state: EnergyEigenstate | int) -> int:
+    def _index_of_state(self, state: EnergyEigenstate | int) -> int:
         """ Index in reduced_basis of a reduced-basis state, a kept state of the full basis, or an index. """
         n_kept = len(self._P)
         if isinstance(state, (int, np.integer)):
@@ -291,44 +291,44 @@ class AdiabaticEliminator:
             raise IonSimError(f"State {state.name} is eliminated.")
         raise IonSimError(f"State {getattr(state, 'name', state)} is not a state of the reduced or the full basis.")
 
-    def light_shift(self, state: EnergyEigenstate | int) -> float:
+    def light_shift_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Static light shift (rad/s) of a kept state induced by the elimination: its diagonal shift in the bare-state
             basis (see light_shifts). """
-        return float(self._light_shifts[self._index(state)])
+        return float(self._light_shifts[self._index_of_state(state)])
 
-    def differential_light_shift(self, state_1: EnergyEigenstate | int, state_2: EnergyEigenstate | int) -> float:
+    def differential_light_shift_between_states(self, state_1: EnergyEigenstate | int, state_2: EnergyEigenstate | int) -> float:
         """ Differential light shift (rad/s) of two kept states induced by the elimination: 
-                light_shift(state_1) - light_shift(state_2),
+                light_shift_of_state(state_1) - light_shift_of_state(state_2),
 
             It is the static diagonal shift in the bare-state basis only: energy shifts of the input Hamiltonian and
             oscillating shifts (time-averaged or kept) are not included. 
         """
-        return self.light_shift(state_1) - self.light_shift(state_2)
+        return self.light_shift_of_state(state_1) - self.light_shift_of_state(state_2)
 
-    def scattering_rate(self, state: EnergyEigenstate | int) -> float:
+    def scattering_rate_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Total photon-scattering rate (1/s) out of a reduced-basis state, sum_L sum_g |L_eff(g, p)|^2. """
-        p = self._index(state)
+        p = self._index_of_state(state)
         return float(sum(np.sum(np.abs(matrix[:, p])**2) for matrix, _ in self._scattering_operators))
 
-    def rayleigh_scattering_rate(self, state: EnergyEigenstate | int) -> float:
+    def rayleigh_scattering_rate_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Elastic (Rayleigh) scattering rate (1/s) of a reduced-basis state: sum_L |L_eff(p, p)|^2. """
-        p = self._index(state)
+        p = self._index_of_state(state)
         return float(sum(np.abs(matrix[p, p])**2 for matrix, _ in self._scattering_operators))
 
-    def raman_scattering_rate(self, state: EnergyEigenstate | int, final_state: EnergyEigenstate | int | None = None) -> float:
+    def raman_scattering_rate_of_state(self, state: EnergyEigenstate | int, final_state: EnergyEigenstate | int | None = None) -> float:
         """ Inelastic (Raman) scattering rate (1/s) out of a reduced-basis state, to final_state or to all other states. """
-        p = self._index(state)
+        p = self._index_of_state(state)
         if final_state is None:
-            return self.scattering_rate(p) - self.rayleigh_scattering_rate(p)
-        g = self._index(final_state)
+            return self.scattering_rate_of_state(p) - self.rayleigh_scattering_rate_of_state(p)
+        g = self._index_of_state(final_state)
         if g == p:
             raise IonSimError("The final state of Raman scattering must differ from the initial state.")
         return float(sum(np.abs(matrix[g, p])**2 for matrix, _ in self._scattering_operators))
 
-    def elastic_dephasing_rate(self, state_a: EnergyEigenstate | int, state_b: EnergyEigenstate | int) -> float:
+    def elastic_dephasing_rate_between_states(self, state_a: EnergyEigenstate | int, state_b: EnergyEigenstate | int) -> float:
         """ Decay rate (1/s) of the coherence between two reduced states caused by elastic scattering alone:
             1/2 sum_L |L_eff(a, a) - L_eff(b, b)|^2 (only scattering that distinguishes the states dephases them). """
-        a, b = self._index(state_a), self._index(state_b)
+        a, b = self._index_of_state(state_a), self._index_of_state(state_b)
         return float(0.5 * sum(np.abs(matrix[a, a] - matrix[b, b])**2 for matrix, _ in self._scattering_operators))
 
     # ---- Steps of the elimination, run in order by __init__ ----

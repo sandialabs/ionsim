@@ -225,16 +225,16 @@ class TestLambdaSystem(unittest.TestCase):
         full_g0, full_g1 = effective_model.kept_states
         self.assertIsNot(full_g1, reduced_g1)
         for g1, g0 in ((reduced_g1, reduced_g0), (full_g1, full_g0), (1, 0), (full_g1, 0)):
-            self.assertAlmostEqual(effective_model.differential_light_shift(g1, g0) / expected, 1., places=9)
-        self.assertEqual(effective_model.differential_light_shift(full_g0, full_g1),
-                         -effective_model.differential_light_shift(full_g1, full_g0))
-        for method in ('light_shift', 'scattering_rate', 'rayleigh_scattering_rate', 'raman_scattering_rate'):
+            self.assertAlmostEqual(effective_model.differential_light_shift_between_states(g1, g0) / expected, 1., places=9)
+        self.assertEqual(effective_model.differential_light_shift_between_states(full_g0, full_g1),
+                         -effective_model.differential_light_shift_between_states(full_g1, full_g0))
+        for method in ('light_shift_of_state', 'scattering_rate_of_state', 'rayleigh_scattering_rate_of_state', 'raman_scattering_rate_of_state'):
             self.assertEqual(getattr(effective_model, method)(full_g1), getattr(effective_model, method)(reduced_g1))
-        self.assertEqual(effective_model.elastic_dephasing_rate(full_g0, full_g1), effective_model.elastic_dephasing_rate(0, 1))
+        self.assertEqual(effective_model.elastic_dephasing_rate_between_states(full_g0, full_g1), effective_model.elastic_dephasing_rate_between_states(0, 1))
         with self.assertRaisesRegex(IonSimError, 'is eliminated'):
-            effective_model.light_shift(effective_model.eliminated_states[0])
+            effective_model.light_shift_of_state(effective_model.eliminated_states[0])
         with self.assertRaisesRegex(IonSimError, 'out of range'):
-            effective_model.light_shift(2)
+            effective_model.light_shift_of_state(2)
 
     def test_inputs_kept_and_results_read_only(self):
         """ The eliminator keeps its inputs and exposes its results as read-only properties. """
@@ -253,7 +253,7 @@ class TestLambdaSystem(unittest.TestCase):
                 setattr(effective_model, name, None)
         with self.assertRaises(ValueError):
             effective_model.light_shifts[0] = 0.
-        self.assertEqual(effective_model.light_shift(0), effective_model.light_shifts[0])
+        self.assertEqual(effective_model.light_shift_of_state(0), effective_model.light_shifts[0])
 
     def test_kept_block_passes_through(self):
         """ Terms among kept states are read from the Hamiltonian's stored entries and passed through unchanged: static and
@@ -304,7 +304,7 @@ class TestFullVersusEffective(unittest.TestCase):
         D = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited, frame, coherent_channels=True)
         effective_model = AdiabaticEliminator(H, excited, D)
         self.assertLess(effective_model.max_perturbation_ratio, 0.05)
-        self.assertGreater(effective_model.scattering_rate(0) * 0.5e-6, 0.1)  # > 0.1 scattering events in the simulated time
+        self.assertGreater(effective_model.scattering_rate_of_state(0) * 0.5e-6, 0.1)  # > 0.1 scattering events in the simulated time
 
         times = np.linspace(0., 0.5e-6, 6)
         rho0 = np.zeros((len(basis.states),) * 2, dtype=complex); rho0[0, 0] = 1.
@@ -359,7 +359,7 @@ class TestYb355(unittest.TestCase):
             self.assertLess(effective_model.max_perturbation_ratio, 1e-3)
             # the hyperfine corrections average out over the S1/2 sublevels at first order in omega_HF / Delta
             self.assertAlmostEqual(np.mean(effective_model.light_shifts) / shift, 1., delta=1e-4)
-            self.assertAlmostEqual(np.mean([effective_model.scattering_rate(i) for i in range(4)]) / scatter, 1., delta=1e-4)
+            self.assertAlmostEqual(np.mean([effective_model.scattering_rate_of_state(i) for i in range(4)]) / scatter, 1., delta=1e-4)
 
     def test_counter_rotating_light_shift(self):
         """ With counter-rotating terms the scalar shift is sum_J Omega_J^2 / 12 [1/Delta_J - 1/(omega + omega_J)]. At 355 nm
@@ -385,9 +385,9 @@ class TestYb355(unittest.TestCase):
         # scattering is unchanged (rotating-wave level); the dropped counter-rotating paths are a small incoherent rate
         rwa = self.results[True]
         for i in range(4):
-            self.assertAlmostEqual(effective_model.scattering_rate(i) / rwa.scattering_rate(i), 1., places=10)
+            self.assertAlmostEqual(effective_model.scattering_rate_of_state(i) / rwa.scattering_rate_of_state(i), 1., places=10)
         self.assertGreater(effective_model.dropped_counter_rotating_scattering_rate, 0.)
-        self.assertLess(effective_model.dropped_counter_rotating_scattering_rate, 1e-2 * sum(rwa.scattering_rate(i) for i in range(4)))
+        self.assertLess(effective_model.dropped_counter_rotating_scattering_rate, 1e-2 * sum(rwa.scattering_rate_of_state(i) for i in range(4)))
 
     def test_coherent_channels_suppress_rayleigh_dephasing(self):
         """ The total scattering rate does not depend on the decay-channel representation, but the Rayleigh/Raman split
@@ -396,9 +396,9 @@ class TestYb355(unittest.TestCase):
         coherent, secular = self.results[True], self.results[False]
         names = [s.name for s in coherent.reduced_basis.states]
         a, b = names.index('S1/2,0,0'), names.index('S1/2,1,0')
-        self.assertAlmostEqual(coherent.scattering_rate(a) / secular.scattering_rate(a), 1., places=10)
-        self.assertLess(coherent.elastic_dephasing_rate(a, b), 1e-5 * coherent.scattering_rate(a))
-        self.assertGreater(secular.elastic_dephasing_rate(a, b), 0.1 * secular.scattering_rate(a))
+        self.assertAlmostEqual(coherent.scattering_rate_of_state(a) / secular.scattering_rate_of_state(a), 1., places=10)
+        self.assertLess(coherent.elastic_dephasing_rate_between_states(a, b), 1e-5 * coherent.scattering_rate_of_state(a))
+        self.assertGreater(secular.elastic_dephasing_rate_between_states(a, b), 0.1 * secular.scattering_rate_of_state(a))
         np.testing.assert_allclose(coherent.light_shifts, secular.light_shifts, rtol=1e-12)
 
 
