@@ -107,6 +107,10 @@ class AdiabaticEliminator:
         max_secular_ratio: max ||L_i|| ||L_j|| / |nu_i - nu_j| over the photon-frequency groups of each input Lindblad
             operator; the small parameter of keeping them as separate operators.
 
+        Queries for a kept state (a state of reduced_basis, the same state of the full basis, or its index): light_shift,
+        differential_light_shift, scattering_rate, rayleigh_scattering_rate, raman_scattering_rate and
+        elastic_dephasing_rate.
+
         The inputs are available as full_hamiltonian, levels_to_eliminate, full_dissipator, validity_threshold,
         time_average_oscillating_shifts and rwa_rate_cutoff; rate_tolerance is the numerical tolerance used for rates.
     """
@@ -268,17 +272,38 @@ class AdiabaticEliminator:
         return list(self._scattering_operators)
 
     # ---- Scattering and light-shift queries ----
+    # Each accepts a kept state as a state of reduced_basis, the same state of the full basis (an element of
+    # kept_states), or its index in reduced_basis.
     def _index(self, state: EnergyEigenstate | int) -> int:
+        """ Index in reduced_basis of a reduced-basis state, a kept state of the full basis, or an index. """
+        n_kept = len(self._P)
         if isinstance(state, (int, np.integer)):
+            if not 0 <= state < n_kept:
+                raise IonSimError(f"State index {state} is out of range for the reduced basis of {n_kept} states.")
             return int(state)
         for index, reduced_state in enumerate(self._reduced_basis.states):
             if reduced_state is state:
                 return index
-        raise IonSimError(f"State {getattr(state, 'name', state)} is not a state of the reduced basis.")
+        for index, full_index in enumerate(self._P_in_reduced_order):  # kept_states[i] is reduced_basis.states[i]
+            if self._basis.states[full_index] is state:
+                return index
+        if any(self._basis.states[q] is state for q in self._Q):
+            raise IonSimError(f"State {state.name} is eliminated.")
+        raise IonSimError(f"State {getattr(state, 'name', state)} is not a state of the reduced or the full basis.")
 
     def light_shift(self, state: EnergyEigenstate | int) -> float:
-        """ Static light shift (rad/s) of a reduced-basis state (or its index). """
+        """ Static light shift (rad/s) of a kept state induced by the elimination: its diagonal shift in the bare-state
+            basis (see light_shifts). """
         return float(self._light_shifts[self._index(state)])
+
+    def differential_light_shift(self, state_1: EnergyEigenstate | int, state_2: EnergyEigenstate | int) -> float:
+        """ Differential light shift (rad/s) of two kept states induced by the elimination: 
+                light_shift(state_1) - light_shift(state_2),
+
+            It is the static diagonal shift in the bare-state basis only: energy shifts of the input Hamiltonian and
+            oscillating shifts (time-averaged or kept) are not included. 
+        """
+        return self.light_shift(state_1) - self.light_shift(state_2)
 
     def scattering_rate(self, state: EnergyEigenstate | int) -> float:
         """ Total photon-scattering rate (1/s) out of a reduced-basis state, sum_L sum_g |L_eff(g, p)|^2. """

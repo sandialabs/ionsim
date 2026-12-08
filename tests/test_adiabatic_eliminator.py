@@ -210,6 +210,32 @@ class TestLambdaSystem(unittest.TestCase):
         expected_shift_0 = abs(self.Omega1)**2 / (4 * self.Delta) + abs(self.Omega2)**2 / (4 * (self.Delta + self.delta - splitting))
         self.assertAlmostEqual(cut.light_shifts[0] / expected_shift_0, 1., places=6)
 
+    def test_differential_light_shift(self):
+        """ Differential light shift of the clock states, Re |Omega2|^2 / (4 (Delta + delta + i Gamma/2))
+            - Re |Omega1|^2 / (4 (Delta + i Gamma/2)); kept states are accepted as reduced-basis states, full-basis states
+            or indices. """
+        H = self.hamiltonian([-energy for energy in self.E])
+        D = self.dissipator([-energy for energy in self.E])
+        effective_model = AdiabaticEliminator(H, [self.e], D)
+        # Decay rate of |e> in the dissipator: the partial rate into the basis states, sum_L |<g|L|e>|^2 (not 1 / lifetime).
+        Gamma = sum(np.sum(np.abs(np.asarray(L.get_matrix(0.))[:, 2])**2) for L in D.lindblad_operators)
+        shift = lambda rabi, detuning: np.real(abs(rabi)**2 / (4. * (detuning + 0.5j * Gamma)))
+        expected = shift(self.Omega2, self.Delta + self.delta) - shift(self.Omega1, self.Delta)
+        reduced_g0, reduced_g1 = effective_model.reduced_basis.states
+        full_g0, full_g1 = effective_model.kept_states
+        self.assertIsNot(full_g1, reduced_g1)
+        for g1, g0 in ((reduced_g1, reduced_g0), (full_g1, full_g0), (1, 0), (full_g1, 0)):
+            self.assertAlmostEqual(effective_model.differential_light_shift(g1, g0) / expected, 1., places=9)
+        self.assertEqual(effective_model.differential_light_shift(full_g0, full_g1),
+                         -effective_model.differential_light_shift(full_g1, full_g0))
+        for method in ('light_shift', 'scattering_rate', 'rayleigh_scattering_rate', 'raman_scattering_rate'):
+            self.assertEqual(getattr(effective_model, method)(full_g1), getattr(effective_model, method)(reduced_g1))
+        self.assertEqual(effective_model.elastic_dephasing_rate(full_g0, full_g1), effective_model.elastic_dephasing_rate(0, 1))
+        with self.assertRaisesRegex(IonSimError, 'is eliminated'):
+            effective_model.light_shift(effective_model.eliminated_states[0])
+        with self.assertRaisesRegex(IonSimError, 'out of range'):
+            effective_model.light_shift(2)
+
     def test_inputs_kept_and_results_read_only(self):
         """ The eliminator keeps its inputs and exposes its results as read-only properties. """
         H = self.hamiltonian([-energy for energy in self.E])
