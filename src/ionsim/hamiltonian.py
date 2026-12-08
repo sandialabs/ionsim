@@ -12,6 +12,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from functools import cached_property
 from icecream import ic
+import time
 
 from ionsim.basis import StandardBasis
 from ionsim.operators import Operator, Coupling, EnergyShift, GeneralOperator, EnergyShiftOperator, CouplingOperator
@@ -98,8 +99,6 @@ class Hamiltonian(MultiOperator):
     def evolve_wavefunction(self, initial_wavefunction: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
         """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) psi computed by right_multiply_by()."""
         assert(self.size == len(initial_wavefunction))
-        import time
-        from icecream import ic
         start = time.perf_counter()
         result = solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.right_multiply_by, **kwargs)
         end = time.perf_counter()
@@ -109,8 +108,8 @@ class Hamiltonian(MultiOperator):
     def adiabatically_eliminate(self, levels_to_eliminate: list, dissipator=None, **kwargs):
         """ Adiabatically eliminate levels (e.g. far-detuned levels of a multi-photon transition).
 
-            Returns an AdiabaticEliminationResult with the effective Hamiltonian (and Dissipator, if one is given) on the
-            reduced product basis. 
+            Returns AdiabaticEliminator(self, levels_to_eliminate, dissipator, **kwargs), with the effective Hamiltonian (and
+            Dissipator, if one is given) on the reduced product basis; see AdiabaticEliminator for the arguments.
         """
-        from ionsim.adiabatic_eliminator import adiabatically_eliminate
-        return adiabatically_eliminate(self, levels_to_eliminate, dissipator, **kwargs)
+        from ionsim.adiabatic_eliminator import AdiabaticEliminator
+        return AdiabaticEliminator(self, levels_to_eliminate, dissipator, **kwargs)
