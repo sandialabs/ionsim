@@ -21,6 +21,10 @@
         With the complex denominators:
 
         D_k(p, q) = E_p - E_q + w_k + i Gamma_q / 2
+
+            where E_j is the frame-shifted energy of state j, i.e. E_j |j><j| after frame-shifting. 
+            w_k is the oscillation rate of coupling k between states p,q: exp(-i w_k t) |p><q|.  
+
             for the term k from p to q:
         H_eff(p, p') = H_PP(p, p') + 1/2 sum_q sum_{k, l} conj(v_l) v_k [1/D_k(p', q) + 1/conj(D_l(p, q))] exp(-i (w_k - w_l) t)
         L_eff(g, p)  = L_PP(g, p) + sum_q sum_k lambda_{g q} v_k / D_k(p, q) exp(-i (r_{gq} + w_k) t)
