@@ -23,6 +23,7 @@ from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import SMALLEST_ENERGY_SCALE, RELATIVE_FREQUENCY_RESOLUTION
+from ionsim.custom_types import Matrix #, Vector
 
 
 class AdiabaticEliminator:
@@ -585,7 +586,7 @@ class AdiabaticEliminator:
                     scattering.append((reduced_index[g], reduced_index[p], scattering_amplitude, nu, total_rate))
             for group in _group(scattering, lambda element: element[3], resolution):
                 nu, entries = _merge_elements(group)
-                matrix = _entries_matrix(entries, n_kept)
+                matrix = _matrix_from_entries(entries, n_kept)
                 if np.max(np.abs(matrix)) >= SMALLEST_ENERGY_SCALE:
                     matrix.flags.writeable = False
                     scattering_operators.append((matrix, nu))
@@ -595,7 +596,7 @@ class AdiabaticEliminator:
             groups = []  # (norm, photon frequency) of this input operator's effective operators
             for group in _group(scattering + unchanged_decay, lambda element: element[3], resolution):
                 nu, entries = _merge_elements(group)
-                matrix = _entries_matrix(entries, n_kept)
+                matrix = _matrix_from_entries(entries, n_kept)
                 if np.max(np.abs(matrix)) < SMALLEST_ENERGY_SCALE:
                     continue
                 groups.append((np.linalg.norm(matrix, 2), nu))
@@ -652,7 +653,7 @@ def _merge_elements(group: list[tuple]) -> tuple[float, dict]:
     return group[0][3], entries
 
 
-def _entries_matrix(entries: dict, size: int) -> np.ndarray:
+def _matrix_from_entries(entries: dict, size: int) -> Matrix: 
     matrix = np.zeros((size, size), dtype=complex)
     for (row, column), (amplitude, _) in entries.items():
         matrix[row, column] = amplitude
