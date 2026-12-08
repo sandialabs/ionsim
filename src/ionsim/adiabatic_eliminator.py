@@ -535,7 +535,7 @@ class AdiabaticEliminator:
             return rate - (reduced_frame[row] - reduced_frame[column])
         def mod_function_of(coupling: tuple) -> Callable | None:
             return coupling[4]
-        for group in _group(couplings, bare_rate, resolution, label_of=mod_function_of):
+        for group in _group(couplings, bare_rate, resolution, modulation_of=mod_function_of):
             strengths = {}
             for row, column, strength, _, _ in group:
                 strengths[(row, column)] = strengths.get((row, column), 0.) + strength
@@ -627,14 +627,14 @@ def _stored_entries(operator: MultiOperator) -> list[tuple]:
             in zip(entries.rows, entries.columns, entries.strengths, entries.rates, entries.term_indices) if strength != 0]
 
 
-def _group(items: list, rate_of: Callable, resolution: float, label_of: Callable | None = None) -> list[list]:
-    """ Group items whose rates (rate_of(item)) agree within resolution and, if label_of is given, whose labels are the same
+def _group(items: list, rate_of: Callable, resolution: float, modulation_of: Callable | None = None) -> list[list]:
+    """ Group items whose rates (rate_of(item)) agree within resolution and, if modulation_of is given, whose labels are the same
         object (e.g. a modulation function). Items are taken in order of rate, and the first (lowest-rate) member of a
         group sets its reference rate. """
     groups = []  # (label, reference rate, members)
     for item in sorted(items, key=rate_of):
         rate = rate_of(item)
-        label = label_of(item) if label_of is not None else None
+        label = modulation_of(item) if modulation_of is not None else None
         for group_label, reference, members in groups:
             if group_label is label and abs(rate - reference) <= resolution:
                 members.append(item)
