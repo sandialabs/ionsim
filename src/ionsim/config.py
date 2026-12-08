@@ -10,7 +10,8 @@
 NUMERICAL_EQUIVALENCE_THRESHOLD = 1e-12 # TODO: create configuration data files and load from there
 NUMERICAL_ERROR_THRESHOLD = 1e-3 # 1e-4 # 1e-5 # 1e-6 # 1e-7
 SMALLEST_ENERGY_SCALE = 1e-4 # rad./s
-MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL = 32 # largest basis for which Gate.from_lindbladian uses the matrix exponential by default
+MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL = 32 # largest basis for which Gate.from_lindbladian uses the matrix exponential by default
+MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL = 32 # largest basis for which Gate.from_hamiltonian uses the matrix exponential by default
 
 # Keys accepted in each quantum-number dictionary passed to AtomicStructure.from_species(quantum_numbers=...).
 # Structural keys identify the manifold (config-file level); projection keys identify the state within it.

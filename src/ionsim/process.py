@@ -20,7 +20,7 @@ import itertools
 from icecream import ic
 
 from ionsim.custom_math import trapz_for_matrix
-from ionsim.custom_types import Vector, Matrix
+from ionsim.custom_types import Vector, Matrix, as_dense_matrix
 from ionsim.energy_level import EnergyLevel, EnergyEigenstate
 from ionsim.noise import Noise
 from ionsim.basis import DegreeOfFreedom, Basis, StandardBasis, PauliProductBasis
@@ -30,7 +30,8 @@ from ionsim.lindbladian import Lindbladian
 from ionsim.state import State
 from ionsim.operators import Operator
 from ionsim.ionsim_error import IonSimError
-from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD, MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL
+from ionsim.config import (NUMERICAL_EQUIVALENCE_THRESHOLD, MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL,
+                           MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL)
 
 
 
@@ -51,13 +52,6 @@ class Gate(Process):
     parameters: dict[str, float] = field(default_factory=dict)
 
     unitary: Matrix | None = None
-
-    def __post_init__(self):
-        # Check that process_matrix_function(**parameter_args) == process_matrix 
-        if self.process_matrix_function:
-            if not (self.process_matrix_function(**self.parameters) == self.process_matrix).all:
-                raise IonSimError(f"Error, process matrix function and process matrix attributes do not correspond.")
-
 
     @classmethod #TODO: let default target_dofs be all degrees of freedom
     def from_unitary(cls, basis: Basis, unitary: Matrix, target_dofs: list[DegreeOfFreedom]):
@@ -112,6 +106,7 @@ class Gate(Process):
             ode_solver: str = 'odeintz',
             *,
             initial_density_matrices_for_dofs_to_trace_out: list[Matrix] | None = None,
+            hamiltonian_time_independent: bool | None = None,
             **ode_solver_kwargs):
         """ Build a gate by solving the Schrodinger equation for a complete set of initial states.
 
@@ -123,6 +118,9 @@ class Gate(Process):
             - For a gate on a reduced Hilbert space, we use the convention that first DOFS (e.g. motional) are traced out and then 
                 a further projection may occur. Therefore, the projection information should be included on the reduced Hilbert space 
                 after tracing out DOFs.  
+            - (keyword-only) hamiltonian_time_independent=True builds the gate from the unitary exp(-i H t), and False solves the
+                Schrodinger equation. Neither choice is checked against the Hamiltonian. The default (None) uses exp(-i H t) when
+                Hamiltonian.is_time_independent holds and the basis has at most MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL states.
         """ 
         if dofs_to_trace_out is not None:
             if initial_wavefunctions_for_dofs_to_trace_out is not None and initial_density_matrices_for_dofs_to_trace_out is not None:
@@ -137,6 +135,12 @@ class Gate(Process):
                     weights, vectors = np.linalg.eigh(density_matrix)
                     ensembles.append([(weight, vector) for weight, vector in zip(weights, vectors.T) if abs(weight) > NUMERICAL_EQUIVALENCE_THRESHOLD])
         projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices = _determine_projection_components(reduced_basis, states_to_project, levels_to_project, basis, dofs_to_trace_out)
+
+        # For a time-independent Hamiltonian, the full-space unitary is a matrix exponential, computed once and applied to each
+        # initial state. The matrix exponential needs a dense matrix, and a sparse Hamiltonian gives a sparse one.
+        if hamiltonian_time_independent is None:
+            hamiltonian_time_independent = len(basis.states) <= MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL and hamiltonian.is_time_independent
+        propagator = scipy.linalg.expm(-1j * as_dense_matrix(hamiltonian.get_matrix(0), warn=False) * duration) if hamiltonian_time_independent else None
 
         def final_wavefunctions(initial_wavefunctions_by_dof: dict[DegreeOfFreedom, Vector] | None=None):
             """ The final wavefunctions of the basis states, or of the reduced basis states tensored with the initial wavefunctions of
@@ -154,9 +158,12 @@ class Gate(Process):
                 else:
                     initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
 
-                final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
-                if 'time_evals' in ode_solver_kwargs:
-                    final_state = final_state[-1]
+                if propagator is not None:
+                    final_state = initial_state.propagate_using_unitary(propagator)
+                else:
+                    final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
+                    if 'time_evals' in ode_solver_kwargs:
+                        final_state = final_state[-1]
                 # At the end of each evolution, project out the unwanted states.
                 # It is equivalent to do the projection at this stage (before building the process matrix)
                 #  compared to projecting the full process matrix.
@@ -214,7 +221,7 @@ class Gate(Process):
             - The gate is built in the reduced or projected basis. 
             - lindbladian_time_independent=True builds the gate from exp(L t), and False solves the master equation. Neither choice is
                 checked against the Lindbladian. The default (None) uses exp(L t) when Lindbladian.is_time_independent holds, no DOF is
-                traced out, and the basis has at most MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL states; otherwise it solves the master equation.
+                traced out, and the basis has at most MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL states; otherwise it solves the master equation.
             - lindbladian_commutes_at_later_times=True builds the gate from exp(integral of L(t) dt). It is never the default, since the
                 commutation is not checked.
         """
@@ -229,12 +236,13 @@ class Gate(Process):
         # to each initial state. When tracing out, the default is d(d+1)/2 solves on the reduced space, which is cheaper
         # than the exponential of the N^2 x N^2 Lindbladian.
         if lindbladian_time_independent is None:
-            lindbladian_time_independent = (dofs_to_trace_out is None and len(basis.states) <= MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL
+            lindbladian_time_independent = (dofs_to_trace_out is None and len(basis.states) <= MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL
                                             and lindbladian.is_time_independent)
+        # The matrix exponential and quad_vec need dense matrices, and a sparse Lindbladian gives sparse ones.
         if lindbladian_time_independent:
-            propagator = scipy.linalg.expm(lindbladian.get_matrix(0) * duration)
+            propagator = scipy.linalg.expm(as_dense_matrix(lindbladian.get_matrix(0), warn=False) * duration)
         elif lindbladian_commutes_at_later_times:
-            L_integral, err = quad_vec(lindbladian.get_matrix, 0., duration)
+            L_integral, err = quad_vec(lambda t: as_dense_matrix(lindbladian.get_matrix(t), warn=False), 0., duration)
             propagator = scipy.linalg.expm(L_integral)
         else:
             propagator = None

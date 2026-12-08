@@ -23,7 +23,7 @@ from ionsim.operators import EnergyShiftOperator, CouplingOperator, GeneralOpera
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
-from ionsim.config import MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL
+from ionsim.config import MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL, MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL
 from ionsim.state import State 
 from ionsim.testing import assert_array_close
 
@@ -246,6 +246,20 @@ class TestGateFromLindbladian(unittest.TestCase):
                     self.assertEqual(fast_gate.process_matrix.shape, gate.process_matrix.shape)
                     assert_array_close(fast_gate.process_matrix, gate.process_matrix, rtol=0, atol=1e-6)
 
+    def test_sparse_lindbladian(self):
+        """ Test that a sparse Lindbladian gives the gate of the dense one on every evolution, the default included. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, dense = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        H, D = dense.hamiltonian, dense.dissipator
+        sparse = Lindbladian(hamiltonian=Hamiltonian(basis, H.operators, H.rotating_frame_energies, sparse=True),
+                             dissipator=Dissipator(basis, D.operators, D.rotating_frame_energies, sparse=True))
+        reference = Gate.from_lindbladian(basis, dense, self.duration, lindbladian_time_independent=False)
+        for options in [{}, {'lindbladian_time_independent': True}, {'lindbladian_time_independent': False},
+                        {'lindbladian_time_independent': False, 'lindbladian_commutes_at_later_times': True}]:
+            with self.subTest(**options):
+                gate = Gate.from_lindbladian(basis, sparse, self.duration, **options)
+                assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+
     def test_default_is_matrix_exponential_for_small_time_independent_gates(self):
         """ For a time-independent Lindbladian on few states, the default gate is the matrix-exponential gate: it solves no ODE and
             matches the master equation. """
@@ -259,13 +273,13 @@ class TestGateFromLindbladian(unittest.TestCase):
         assert_array_close(default.process_matrix, master.process_matrix, rtol=0, atol=1e-6)
 
     def test_default_solves_master_equation_above_the_size_cap_or_when_tracing_out(self):
-        """ Above MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL states, or when a DoF is traced out, a time-independent Lindbladian is solved by
+        """ Above MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL states, or when a DoF is traced out, a time-independent Lindbladian is solved by
             the master equation. Passing lindbladian_time_independent=True still gives the matrix exponential. """
         basis = StandardBasis([self.spins[0], self.mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         tracing_out = {'dofs_to_trace_out': [self.mode], 'initial_density_matrices_for_dofs_to_trace_out': [self.rho_motion]}
-        for cap, options in [(4, {}), (MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL, tracing_out)]:
-            with self.subTest(cap=cap, tracing_out=bool(options)), mock.patch('ionsim.process.MAX_STATES_FOR_DEFAULT_MATRIX_EXPONENTIAL', cap):
+        for cap, options in [(4, {}), (MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL, tracing_out)]:
+            with self.subTest(cap=cap, tracing_out=bool(options)), mock.patch('ionsim.process.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL', cap):
                 with mock.patch.object(State, 'propagate_using_master_equation', autospec=True, side_effect=State.propagate_using_master_equation) as solve:
                     Gate.from_lindbladian(basis, lindbladian, self.duration, **options)
                 self.assertGreater(solve.call_count, 0)
@@ -287,6 +301,41 @@ class TestGateFromLindbladian(unittest.TestCase):
         self.assertGreater(solve.call_count, 0)
         gate = Gate.from_lindbladian(basis, modulated, self.duration, lindbladian_time_independent=True)
         assert_array_close(gate.process_matrix, expm(modulated.get_matrix(0) * self.duration), rtol=0, atol=1e-12)
+
+    def test_from_hamiltonian_default_is_unitary_exponential_for_small_time_independent_hamiltonians(self):
+        """ Test that for a time-independent Hamiltonian on few states, the default gate comes from the unitary exponential: it solves no
+            ODE and matches the Schrodinger equation, with and without tracing out, for a dense and a sparse Hamiltonian. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        dense, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        sparse = Hamiltonian(basis, dense.operators, dense.rotating_frame_energies, sparse=True)
+        self.assertTrue(dense.is_time_independent)
+        tracing_out = {'dofs_to_trace_out': [self.mode], 'initial_wavefunctions_for_dofs_to_trace_out': [np.eye(4)[1]]}
+        for hamiltonian in [dense, sparse]:
+            for options in [{}, tracing_out]:
+                with self.subTest(sparse=hamiltonian is sparse, tracing_out=bool(options)):
+                    schrodinger = Gate.from_hamiltonian(basis, hamiltonian, self.duration, hamiltonian_time_independent=False, **options)
+                    with mock.patch.object(State, 'propagate_using_schrodinger_equation') as solve:
+                        default = Gate.from_hamiltonian(basis, hamiltonian, self.duration, **options)
+                    solve.assert_not_called()
+                    assert_array_close(default.process_matrix, schrodinger.process_matrix, rtol=0, atol=1e-6)
+
+    def test_from_hamiltonian_default_solves_schrodinger_equation_otherwise(self):
+        """ Test that the default solves the Schrodinger equation above MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL states or for a
+            time-dependent Hamiltonian, and that hamiltonian_time_independent=True gives exp(-i H(0) t), unchecked. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        modulated = Hamiltonian(basis, [replace(op, modulation_function=lambda t: 1. + 0.5 * np.cos(2 * np.pi * 1e4 * t)) for op in hamiltonian.operators],
+                                hamiltonian.rotating_frame_energies, sparse=False)
+        self.assertFalse(modulated.is_time_independent)
+        for label, H, cap in [('above the cap', hamiltonian, 4), ('time dependent', modulated, MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL)]:
+            with self.subTest(label), mock.patch('ionsim.process.MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL', cap):
+                with mock.patch.object(State, 'propagate_using_schrodinger_equation', autospec=True, side_effect=State.propagate_using_schrodinger_equation) as solve:
+                    Gate.from_hamiltonian(basis, H, self.duration)
+                self.assertGreater(solve.call_count, 0)
+                with mock.patch.object(State, 'propagate_using_schrodinger_equation') as solve:
+                    gate = Gate.from_hamiltonian(basis, H, self.duration, hamiltonian_time_independent=True)
+                solve.assert_not_called()
+                assert_array_close(gate.unitary, expm(-1j * H.get_matrix(0) * self.duration), rtol=0, atol=1e-12)
 
     def test_projection_by_states_of_whole_levels_matches_levels(self):
         """ States that make up whole levels project onto the same product basis as those levels, on the master equation and on both
