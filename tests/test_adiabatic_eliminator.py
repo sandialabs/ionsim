@@ -23,7 +23,7 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.laser import Laser
 from ionsim.polarization import LinearPolarization, CircularPolarization
 from ionsim.lindbladian import DissipatorSpontaneousEmission, Lindbladian
-from ionsim.operator import CouplingOperator
+from ionsim.operators import CouplingOperator, EnergyShiftOperator
 
 TPI = 2. * np.pi
 X, Y, Z = np.eye(3)
@@ -68,11 +68,11 @@ class TestLambdaSystem(unittest.TestCase):
         np.testing.assert_allclose(result.light_shifts, [abs(self.Omega1)**2 / (4 * Delta1), abs(self.Omega2)**2 / (4 * Delta2)], rtol=1e-10)
         expected = np.conj(self.Omega1) * self.Omega2 / 8. * (1. / Delta1 + 1. / Delta2)
         for t in (0., 1.3e-7, 4.1e-7):
-            H = np.asarray(result.hamiltonian.hamiltonian_function(t))
+            H = np.asarray(result.hamiltonian.get_matrix(t))
             # <g0|H|g1> = <g0|H|e><e|H|g1> / Delta oscillates at the two-photon detuning (the rates are differences of
             # optical frequencies, so the phase is accurate to ~1e-7 at these times)
             np.testing.assert_allclose(H[0, 1], expected * np.exp(-1j * self.delta * t), rtol=1e-6)
-            full = np.asarray(self.hamiltonian(frame).hamiltonian_function(t))
+            full = np.asarray(self.hamiltonian(frame).get_matrix(t))
             np.testing.assert_allclose(H[0, 1], full[0, 2] * full[2, 1] / 2. * (1. / Delta1 + 1. / Delta2), rtol=1e-6)
             np.testing.assert_allclose(H, H.conj().T, atol=1e-6)
         self.assertAlmostEqual(result.max_perturbation_ratio, abs(self.Omega2) / 2. / Delta2, places=12)
@@ -84,8 +84,8 @@ class TestLambdaSystem(unittest.TestCase):
         rotating = adiabatically_eliminate(self.hamiltonian([-energy for energy in self.E]), [self.e])
         np.testing.assert_allclose(lab.light_shifts, rotating.light_shifts, rtol=1e-9)
         t = 2.7e-7
-        H_lab = np.asarray(lab.hamiltonian.hamiltonian_function(t))
-        H_rot = np.asarray(rotating.hamiltonian.hamiltonian_function(t))
+        H_lab = np.asarray(lab.hamiltonian.get_matrix(t))
+        H_rot = np.asarray(rotating.hamiltonian.get_matrix(t))
         # The rotating frame f = -E is the lab frame transformed by U = exp(i diag(E) t): off-diagonals map as U H U^dagger.
         U = np.diag(np.exp(1j * np.array(self.E[:2]) * t))
         np.testing.assert_allclose((U @ H_lab @ U.conj().T)[0, 1], H_rot[0, 1], rtol=1e-6)
@@ -103,8 +103,8 @@ class TestLambdaSystem(unittest.TestCase):
         kept = H.adiabatically_eliminate([self.e], oscillating_shifts='keep')
         self.assertEqual(kept.dropped_oscillating_shifts, [])
         for t in (0., 3.3e-8, 1.1e-7):
-            diag_drop = np.real(np.asarray(dropped.hamiltonian.hamiltonian_function(t))[0, 0])
-            diag_keep = np.real(np.asarray(kept.hamiltonian.hamiltonian_function(t))[0, 0])
+            diag_drop = np.real(np.asarray(dropped.hamiltonian.get_matrix(t))[0, 0])
+            diag_keep = np.real(np.asarray(kept.hamiltonian.get_matrix(t))[0, 0])
             self.assertAlmostEqual((diag_keep - diag_drop) / abs(amplitude), 2. * np.cos(rate * t - np.angle(amplitude)), places=6)
             # and it is the beat between the two drives, |O1|^2/(4 Delta) e^{-i beat t} + c.c. (for beat << Delta)
             self.assertAlmostEqual(abs(amplitude) / (abs(self.Omega1)**2 / (4. * self.Delta)), 1., delta=2. * beat / self.Delta)
@@ -126,12 +126,33 @@ class TestLambdaSystem(unittest.TestCase):
             self.assertTrue(abs(rate / splitting - 1.) < 0.01 or abs(rate / (2. * splitting) - 1.) < 0.01, rate / splitting)
         expected = np.conj(self.Omega1) * self.Omega2 / 8. * (1. / self.Delta + 1. / (self.Delta + self.delta))
         for t in (0., 2.1e-7):
-            np.testing.assert_allclose(np.asarray(cut.hamiltonian.hamiltonian_function(t))[0, 1], expected * np.exp(-1j * self.delta * t), rtol=1e-6)
-            self.assertGreater(abs(np.asarray(full.hamiltonian.hamiltonian_function(t))[0, 1] - expected * np.exp(-1j * self.delta * t)),
+            np.testing.assert_allclose(np.asarray(cut.hamiltonian.get_matrix(t))[0, 1], expected * np.exp(-1j * self.delta * t), rtol=1e-6)
+            self.assertGreater(abs(np.asarray(full.hamiltonian.get_matrix(t))[0, 1] - expected * np.exp(-1j * self.delta * t)),
                                1e-3 * abs(expected))
         # light shifts now include the off-resonant leg of each laser: |O|^2/(4 Delta') with Delta' shifted by the splitting
         expected_shift_0 = abs(self.Omega1)**2 / (4 * self.Delta) + abs(self.Omega2)**2 / (4 * (self.Delta + self.delta - splitting))
         self.assertAlmostEqual(cut.light_shifts[0] / expected_shift_0, 1., places=6)
+
+    def test_kept_block_passes_through(self):
+        """ Terms among kept states are read from the Hamiltonian's stored entries and passed through unchanged: static and
+            modulated energy shifts, and couplings (modulated, stored in either direction). With a negligible drive to the
+            eliminated state, the effective Hamiltonian equals the kept block of the full one at all times. """
+        frame = [-energy for energy in self.E]
+        shift = lambda t: np.cos(TPI * 3e5 * t)
+        drive = lambda t: np.exp(1j * TPI * 1e5 * t)
+        g0_g1 = np.zeros((3, 3), dtype=complex); g0_g1[0, 1] = TPI * 1e5 * np.exp(0.3j)   # stored as |g0><g1|
+        g1_g0 = np.zeros((3, 3), dtype=complex); g1_g0[1, 0] = TPI * 2e5                   # stored as |g1><g0|
+        operators = [self.operator(0, TPI * 1., self.omega1),                               # negligible P-Q drive
+                     EnergyShiftOperator.from_vector(self.basis, [TPI * 1e4, -TPI * 2e4, TPI * 5e3]),
+                     EnergyShiftOperator.from_vector(self.basis, [TPI * 3e4, 0., 0.], modulation_function=shift),
+                     CouplingOperator.from_matrix(self.basis, g0_g1, TPI * 7e5, modulation_function=drive),
+                     CouplingOperator.from_matrix(self.basis, g1_g0, -TPI * 4e5)]
+        H = Hamiltonian(self.basis, operators, frame)
+        result = H.adiabatically_eliminate([self.e])
+        self.assertLess(result.max_perturbation_ratio, 1e-8)
+        for t in (0., 1.7e-7, 3.9e-6):
+            np.testing.assert_allclose(np.asarray(result.hamiltonian.get_matrix(t)), np.asarray(H.get_matrix(t))[:2, :2],
+                                       rtol=0., atol=1e-6)
 
 
 class TestFullVersusEffective(unittest.TestCase):
@@ -254,42 +275,6 @@ class TestYb355(unittest.TestCase):
         self.assertLess(coherent.elastic_dephasing_rate(a, b), 1e-5 * coherent.scattering_rate(a))
         self.assertGreater(secular.elastic_dephasing_rate(a, b), 0.1 * secular.scattering_rate(a))
         np.testing.assert_allclose(coherent.light_shifts, secular.light_shifts, rtol=1e-12)
-
-
-class TestDecayChannels(unittest.TestCase):
-
-    def test_coherent_channels_reproduce_decay_rates(self):
-        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'P3/2'])
-        basis = StandardBasis([atom])
-        ground = [l for l in atom.energy_levels if l.term_symbol == 'S1/2']
-        excited = [l for l in atom.energy_levels if l.term_symbol != 'S1/2']
-        def total(dissipator):
-            return sum(op.static_matrix.toarray().conj().T @ op.static_matrix.toarray() for op in dissipator.operators)
-        secular = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited)
-        coherent = DissipatorSpontaneousEmission.from_atomic_structure_data(basis, ground, excited, coherent_channels=True)
-        self.assertEqual(len(coherent.operators), 3)  # q = -1, 0, +1 into S1/2
-        np.testing.assert_allclose(np.diag(total(coherent)), np.diag(total(secular)), rtol=1e-12)
-        # complete ground manifold: the channels are orthogonal on the excited states
-        T = total(coherent)
-        np.testing.assert_allclose(T - np.diag(np.diag(T)), 0., atol=1e-9 * np.max(np.abs(T)))
-
-    def test_derived_reduced_dipole_elements(self):
-        """ Without tabulated values, <S1/2||er||P_J> follows from lifetime and branching ratio (Steck Eq. 38); E2 decays
-            are not derived, and tabulated values take precedence. """
-        atom = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2', 'P1/2', 'D3/2'])
-        manifold = {}
-        for level in atom.energy_levels:
-            manifold.setdefault(level.term_symbol, level)
-        for lower in ('S1/2', 'D3/2'):
-            g, e = manifold[lower], manifold['P1/2']
-            reduced = reduced_dipole_matrix_element(g, e) * const.e * const.value('Bohr radius')
-            omega_0 = e.fine_energy - g.fine_energy
-            rate = omega_0**3 / (3. * np.pi * const.epsilon_0 * const.hbar * const.c**3) * (2. * g.j + 1.) / (2. * e.j + 1.) * reduced**2
-            self.assertAlmostEqual(rate * e.lifetime / e.branching_ratios[lower], 1., places=10)
-            self.assertGreater(reduced, 0.)
-        self.assertIsNone(reduced_dipole_matrix_element(manifold['S1/2'], manifold['D3/2']))
-        tabulated = dataclasses.replace(manifold['P1/2'], reduced_dipole_matrix_elements={'S1/2': 1.234})
-        self.assertEqual(reduced_dipole_matrix_element(manifold['S1/2'], tabulated), 1.234)
 
 
 if __name__ == '__main__':

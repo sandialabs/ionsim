@@ -10,6 +10,7 @@
 """ Counter-rotating laser couplings (include_counter_rotating=True). """
 
 import dataclasses
+from typing import Callable
 import unittest
 
 import numpy as np
@@ -69,7 +70,7 @@ class TestRealField(unittest.TestCase):
         # Quantization axis is Z 
         operators = laser.build_carrier_coupling_operators(basis, [atom], ground, excited, 1, quantization_axis = Z, include_counter_rotating=True)
         self.assertEqual(len(operators), 2 * len(laser.build_carrier_coupling_operators(basis, [atom], ground, excited, 1, quantization_axis = Z)))
-        H_of_t = Hamiltonian(basis, operators, [0.] * len(basis.states)).hamiltonian_function
+        H_of_t = Hamiltonian(basis, operators, [0.] * len(basis.states)).get_matrix
         amplitude = amp_mod or {} 
         phase = phase_mod or {} 
         offset = frequency_mod or {} 

@@ -13,13 +13,16 @@
     couplings to them, for continuous-wave drives. The kept states P and eliminated states Q are split by levels; the
     reduced basis is the product basis without those levels.
 
-    Input. The Hamiltonian is used exactly as hamiltonian_function evaluates it,
-        H(t) = diag(E) + sum_terms [ h |r><c| exp(-i R t) + h.c. ],
-    with E the frame-shifted energies (H0 plus static energy shifts) and R the frame-shifted rate of each term, so no
-    convention for the frame or the laser rates is assumed. Every P-Q term is written in the direction
+    Input. The Hamiltonian and the Lindblad operators are read from their stored entries (MultiOperator.coo_entries and
+    MultiOperator.terms), i.e. exactly as get_matrix() evaluates them:
+        H(t) = sum_entries h f(t) exp(-i R t) |r><c|,
+    with R the frame-shifted rate and f the modulation of each entry's term, so no convention for the frame or the laser
+    rates is assumed. Hamiltonian.terms holds every coupling together with its adjoint, so each P-Q term is read directly
+    in the direction
         <q| H |p> = v exp(-i w t)
-    (an element stored as <p|H|q> = h e^{-i R t} gives v = conj(h), w = -R). Spontaneous emission enters through
-    Lindblad operators with elements <g| L |q> = lambda exp(-i r t), and Gamma_q = (sum_L L^dagger L)_qq.
+    from the entries with row q and column p (the entries <p|H|q> are their Hermitian conjugates). The static diagonal
+    E (H0 plus static energy shifts) gives the energies. Spontaneous emission enters through Lindblad operators with
+    entries <g| L |q> = lambda exp(-i r t), and Gamma_q = (sum_L L^dagger L)_qq.
 
     Effective operators (effective-operator formalism of Reiter and Sorensen, PRA 85, 032111 (2012), generalized to one
     resolvent per drive frequency). With the complex denominators
@@ -57,12 +60,12 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
-from scipy.sparse import csr_matrix
 
 from ionsim.basis import StandardBasis
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.energy_level import EnergyEigenstate, EnergyLevel
-from ionsim.operator import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator
+from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator
+from ionsim.multi_operator import MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator
 from ionsim.ionsim_error import IonSimError
@@ -191,45 +194,53 @@ def adiabatically_eliminate(hamiltonian: Hamiltonian, levels_to_eliminate: list[
     reduced_frame = [float(frame[i]) for i in P_in_reduced_order]
     reduced_states = reduced_basis.states
 
-    # ---- Energies (H0 plus static shifts) and pass-through shifts ----
-    H0, H0_shifts, Hints, Rates = hamiltonian.H0_H0Shifts_Hints_and_Rates
-    energies = np.real(np.asarray(H0.diagonal(), dtype=complex))
-    output_operators = []
-    for operator, shift_matrix in zip(hamiltonian.energy_shift_operators, H0_shifts):
-        diagonal = np.real(np.asarray(shift_matrix.diagonal()).ravel())
-        if operator.modulation_function is None:
-            energies = energies + diagonal
-        elif np.any(np.abs(diagonal[Q]) > SMALLEST_ENERGY_SCALE):
-            raise NotImplementedError("Modulated energy shifts of eliminated states are not supported (CW only).")
-        if np.any(np.abs(diagonal[P]) > SMALLEST_ENERGY_SCALE):
-            # Keep the kept-state part of every energy shift, with its modulation; static ones too, as explicit operators.
-            output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, diagonal[P_in_reduced_order],
-                                                                    modulation_function=operator.modulation_function))
-
-    # ---- Couplings: pass-through P-P terms and directed P->Q terms ----
-    directed = {q: [] for q in Q}  # q -> list of (p, v, w)
-    for operator, Hint, Rate in zip(hamiltonian.coupling_operators, Hints, Rates):
-        Hint, Rate = Hint.tocoo(), Rate.tocsr()
-        passthrough = []
-        for r, c, h in zip(Hint.row, Hint.col, Hint.data):
-            if abs(h) < SMALLEST_ENERGY_SCALE:
-                continue
-            R = float(Rate[r, c])
-            if r in P_set and c in P_set:
-                passthrough.append(Coupling(row_state=reduced_states[reduced_index[r]], column_state=reduced_states[reduced_index[c]],
-                                            strength=h, oscillation_rate=R - (frame[r] - frame[c])))
-            elif r in Q_set and c in Q_set:
-                raise NotImplementedError(f"Couplings among eliminated states ({basis.states[r].name} <-> {basis.states[c].name}) "
-                                          f"are not supported; this needs the resolvent of the eliminated block.")
+    # ---- Stored entries of the Hamiltonian: energies, pass-through terms and directed P->Q terms ----
+    size = len(basis.states)
+    static_diagonal = np.zeros(size, dtype=complex)
+    modulated_diagonals = {}   # id(f) -> (f, diagonal vector), modulated energy shifts of kept states
+    passthrough_couplings = [] # (a, b, h, frame-shifted rate, f) with a < b reduced indices (the Hamiltonian adds h.c.)
+    directed = {q: [] for q in Q}  # q -> list of (p, v, w): <q|H|p> = v e^{-iwt}
+    for r, c, h, R, f in _stored_entries(hamiltonian):
+        if r == c:
+            if abs(R) > SMALLEST_ENERGY_SCALE:
+                raise IonSimError(f"Diagonal Hamiltonian entry of {basis.states[r].name} oscillates at rate {R}; expected a static "
+                                  f"or modulated energy shift.")
+            if f is None:
+                static_diagonal[r] += h
+            elif r in Q_set:
+                raise NotImplementedError("Modulated energy shifts of eliminated states are not supported (CW only).")
             else:
-                if operator.modulation_function is not None:
-                    raise NotImplementedError("Modulated couplings to eliminated states are not supported (CW drives only).")
-                if r in Q_set:   # <q|H|p> = h e^{-iRt}
-                    directed[r].append((c, h, R))
-                else:            # <p|H|q> = h e^{-iRt}, so <q|H|p> = conj(h) e^{+iRt}
-                    directed[c].append((r, np.conj(h), -R))
-        if passthrough:
-            output_operators.append(CouplingOperator(reduced_basis, passthrough, operator.modulation_function))
+                modulated_diagonals.setdefault(id(f), (f, np.zeros(len(P), dtype=complex)))[1][reduced_index[r]] += h
+        elif r in P_set and c in P_set:
+            a, b = reduced_index[r], reduced_index[c]
+            if a < b:   # the entry at (b, a) is its Hermitian conjugate
+                passthrough_couplings.append((a, b, h, R, f))
+        elif r in Q_set and c in Q_set:
+            raise NotImplementedError(f"Couplings among eliminated states ({basis.states[r].name} <-> {basis.states[c].name}) "
+                                      f"are not supported; this needs the resolvent of the eliminated block.")
+        else:
+            if f is not None:
+                raise NotImplementedError("Modulated couplings to eliminated states are not supported (CW drives only).")
+            if r in Q_set:  # <q|H|p> = h e^{-iRt}; the entry <p|H|q> is its Hermitian conjugate
+                directed[r].append((c, h, R))
+    energies = np.real(static_diagonal)
+
+    # Static energy shifts of kept states (the reduced Hamiltonian adds its own H0) and modulated ones, with their modulation.
+    output_operators = []
+    H0_diagonal = np.real(np.asarray(hamiltonian.H0_H0Shifts_Hints_and_rates[0].diagonal()).ravel())
+    static_shifts = (energies - H0_diagonal)[P_in_reduced_order]
+    if np.any(np.abs(static_shifts) > SMALLEST_ENERGY_SCALE):
+        output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, static_shifts))
+    for f, diagonal in modulated_diagonals.values():
+        if np.any(np.abs(diagonal) > SMALLEST_ENERGY_SCALE):
+            output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, np.real(diagonal), modulation_function=f))
+
+    # Pass-through P-P couplings: one CouplingOperator per (modulation, bare rate), as a CouplingOperator has one rate.
+    for f, bare, elements in _group_couplings(passthrough_couplings, reduced_frame, rate_tolerance):
+        couplings = [Coupling(row_state=reduced_states[a], column_state=reduced_states[b], strength=h, oscillation_rate=bare)
+                     for (a, b), h in elements.items() if abs(h) >= SMALLEST_ENERGY_SCALE]
+        if couplings:
+            output_operators.append(CouplingOperator(reduced_basis, couplings, f))
 
     # ---- Decay of eliminated states, scattering channels, pass-through decay ----
     gammas = np.zeros(len(basis.states))
@@ -415,20 +426,26 @@ def _check_dissipator(hamiltonian: Hamiltonian, dissipator: Dissipator):
         raise IonSimError("The dissipator and the Hamiltonian must use the same rotating_frame_energies.")
 
 
+def _stored_entries(operator: MultiOperator) -> list[tuple]:
+    """ The stored entries of a MultiOperator (or Hamiltonian), (row, column, value, frame-shifted rate, modulation), with
+        sum_entries value f(t) e^{-i rate t} |row><column| = operator.get_matrix(t). The prefactor is included in value. """
+    entries = operator.coo_entries
+    modulations = [f for _, _, f in operator.terms]
+    return [(int(row), int(column), complex(operator.prefactor * value), float(rate), modulations[term])
+            for row, column, value, rate, term
+            in zip(entries.rows, entries.columns, entries.strengths, entries.rates, entries.term_indices) if value != 0]
+
+
 def _lindblad_elements(dissipator: Dissipator) -> list[list[tuple]]:
-    """ For each Lindblad operator, its elements (row g, column e, strength, frame-shifted rate), from the dissipator's
-        precomputed Dissipator.lindblad_operator_parts: diagonal elements have rate 0, off-diagonal ones their
-        frame-shifted rate. """
+    """ For each Lindblad operator (Dissipator.lindblad_operators), its stored entries (row g, column e, value,
+        frame-shifted rate); diagonal entries have rate 0. """
     all_elements = []
-    for operator, parts in zip(dissipator.operators, dissipator.lindblad_operator_parts):
-        if operator.modulation_function is not None:
-            raise NotImplementedError("Modulated Lindblad operators are not supported.")
+    for operator in dissipator.lindblad_operators:
         elements = []
-        if parts.static is not None:
-            static = csr_matrix(parts.static).tocoo()
-            elements.extend((int(i), int(j), value, 0.) for i, j, value in zip(static.row, static.col, static.data) if abs(value) > 0.)
-        elements.extend((int(g), int(e), value, float(rate)) for g, e, value, rate
-                        in zip(parts.rows, parts.columns, parts.values, parts.rates) if abs(value) > 0.)
+        for g, e, value, rate, f in _stored_entries(operator):
+            if f is not None:
+                raise NotImplementedError("Modulated Lindblad operators are not supported.")
+            elements.append((g, e, value, rate))
         all_elements.append(elements)
     return all_elements
 
@@ -438,9 +455,9 @@ def _warn_on_offdiagonal_decay(dissipator: Dissipator, Q: list[int]):
     if len(Q) < 2:
         return
     total = np.zeros((len(Q), len(Q)), dtype=complex)
-    for parts in dissipator.lindblad_operator_parts:
-        matrix = parts.matrix(0.)
-        matrix = (matrix.toarray() if hasattr(matrix, 'toarray') else matrix)[:, Q]
+    for operator in dissipator.lindblad_operators:
+        matrix = operator.get_matrix(0.)
+        matrix = (matrix.toarray() if hasattr(matrix, 'toarray') else np.asarray(matrix))[:, Q]
         total += matrix.conj().T @ matrix
     diagonal = np.max(np.abs(np.diag(total))) if total.size else 0.
     off_diagonal = np.max(np.abs(total - np.diag(np.diag(total))))
@@ -485,6 +502,21 @@ def _group_elements_by_rate(elements: list[tuple], tolerance: float) -> list[lis
         reference = group[0][3]
         merged.append([(row, column, amplitude, reference) for (row, column), amplitude in summed.items()])
     return merged
+
+
+def _group_couplings(couplings: list[tuple], reduced_frame: list[float], tolerance: float) -> list[tuple]:
+    """ Group (a, b, strength, frame-shifted rate, modulation) couplings by modulation (by identity) and bare rate
+        (rate - (f_a - f_b), within tolerance), summing equal (a, b). Returns [(modulation, bare rate, {(a, b): strength})]. """
+    groups = []
+    for a, b, h, rate, f in couplings:
+        bare = rate - (reduced_frame[a] - reduced_frame[b])
+        for group in groups:
+            if group[0] is f and _rates_equal(group[1], bare, tolerance):
+                group[2][(a, b)] = group[2].get((a, b), 0.) + h
+                break
+        else:
+            groups.append((f, bare, {(a, b): h}))
+    return groups
 
 
 def _group_matrix(group: list[tuple], size: int) -> tuple[np.ndarray, float]:

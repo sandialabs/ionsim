@@ -43,38 +43,23 @@ class LindbladOperatorParts:
 
     @classmethod
     def from_multi_operator(cls, operator: MultiOperator) -> 'LindbladOperatorParts':
-        """ Decompose a MultiOperator, using its parts exactly as MultiOperator.build_matrix_function does. """
+        """ Decompose a MultiOperator by grouping its stored entries (MultiOperator.coo_entries) by the modulation function of
+            their term (MultiOperator.terms) and their frame-shifted rate, so that matrix(t) == operator.get_matrix(t). """
         size = operator.size
-        elements = []  # (modulation function, rate, row, column, value)
-        for entry in operator.operators:
-            parts = [entry]
-            if isinstance(entry, GeneralOperator):
-                parts = [part for part in (entry.energy_shift_operator_contribution if entry.energy_shifts else None,
-                                           entry.coupling_operator_contribution if entry.couplings else None) if part is not None]
-            for part in parts:
-                if isinstance(part, EnergyShiftOperator):
-                    matrix = csr_matrix(part.static_matrix, dtype=complex).tocoo()
-                    elements.extend((part.modulation_function, 0., row, column, value)
-                                    for row, column, value in zip(matrix.row, matrix.col, matrix.data))
-                elif isinstance(part, CouplingOperator):
-                    matrix, rate = operator._frame_shifted_coupling_matrix_and_rate_from_operator(part)
-                    matrix, rate = csr_matrix(matrix, dtype=complex).tocoo(), csr_matrix(rate)
-                    elements.extend((part.modulation_function, float(rate[row, column]), row, column, value)
-                                    for row, column, value in zip(matrix.row, matrix.col, matrix.data))
-                else:
-                    raise IonSimError(f"Unsupported operator type {type(part).__name__} in a Lindblad operator.")
-
-        tolerance = _rate_tolerance([element[1] for element in elements], operator.rotating_frame_energies)
+        entries = operator.coo_entries
+        modulations = [modulation for _, _, modulation in operator.terms]
+        tolerance = _rate_tolerance(list(entries.rates), operator.rotating_frame_energies)
         groups = []  # [modulation function, rate, rows, columns, values]
-        for modulation, rate, row, column, value in elements:
+        for row, column, value, rate, term in zip(entries.rows, entries.columns, entries.strengths, entries.rates, entries.term_indices):
             if value == 0:
                 continue
+            modulation = modulations[term]
             for group in groups:
                 if group[0] is modulation and abs(group[1] - rate) <= tolerance:
                     group[2].append(row); group[3].append(column); group[4].append(value)
                     break
             else:
-                groups.append([modulation, rate, [row], [column], [value]])
+                groups.append([modulation, float(rate), [row], [column], [value]])
         return cls(size, tuple((modulation, rate, csr_matrix((values, (rows, columns)), shape=(size, size), dtype=complex))
                                for modulation, rate, rows, columns, values in groups),
                    complex(operator.prefactor), operator.sparse)
@@ -314,10 +299,6 @@ class Dissipator:
         """ Gets matrix form of dissipator at time t. """ 
         return self.build_superoperator_matrix_function(t)
 
-    def get_matrix(self, t: float):
-        """ Gets matrix form of dissipator at time t. """ 
-        return self.build_superoperator_matrix_function(t)
-
 
 @dataclass(frozen=True, eq=False)
 class DissipatorSpontaneousEmission(Dissipator):
@@ -423,7 +404,6 @@ class DissipatorSpontaneousEmission(Dissipator):
                 lowering_matrix[to_index, from_index] = np.sqrt(rate)
                 lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(lowering_matrix, [dof]), 0.))
 
-            channels = {}  # (ground term symbol, k, q) -> coherent lowering matrix of this DOF
             for e_level in excited:
                 # Compute decay amplitude and then rate |amp|^2 for each decay pathway 
                 amplitudes = cls._decay_amplitudes(e_level, ground, require_paths=not decay_to_sink, multipole_orders=multipole_orders)
@@ -446,34 +426,12 @@ class DissipatorSpontaneousEmission(Dissipator):
                 if np.any(np.abs(matrix) > 0.):
                     lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(matrix, [dof]), 0.))
 
-            for matrix in channels.values():
-                if np.any(np.abs(matrix) > 0.):
-                    lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(matrix, [dof]), 0.))
-
         return cls(basis, lindblad_operators, frame_energies, sparse)
 
-<<<<<<< HEAD
-    @classmethod
-    def _decay_rates(cls, e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
-                     require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
-        """ Decay rates (1/s) from e_level to each ground level, one entry per (ground level, polarization q) path.
-=======
     @staticmethod
     def _decay_amplitudes(e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
                           require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
-        """ A list of tuples -- signed decay amplitudes (1/sqrt(s)) from e_level, one tuple (ground level, k, q, amplitude) per path, with
-            |amplitude|^2 the partial decay rate of that path (see from_atomic_structure_data).
->>>>>>> faster-math-3_ECM
-
-            Raises if there are no paths and require_paths is True. 
-        """
-        return [(g_level, abs(amplitude)**2) for g_level, _, _, amplitude
-                in cls._decay_amplitudes(e_level, ground_levels, require_paths, multipole_orders)]
-
-    @staticmethod
-    def _decay_amplitudes(e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
-                          require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
-        """ Signed decay amplitudes (1/sqrt(s)) from e_level, one entry (ground level, k, q, amplitude) per path, with
+        """ Signed decay amplitudes (1/sqrt(s)) from e_level, one tuple (ground level, k, q, amplitude) per path, with
             |amplitude|^2 the partial decay rate of that path (see from_atomic_structure_data).
 
             Raises if there are no paths and require_paths is True.
@@ -628,14 +586,15 @@ class Lindbladian:
 
     def evolve_supervector(self, initial_supervector: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
         """ Evolve a supervector by solving the time-dependent Lindblad master equation, dy/dt = L(t) y, with L(t) applied by
-            apply_to_supervector(). The N^2 x N^2 matrix is built only for zvode's Jacobian.
+            apply_to_supervector(). The N^2 x N^2 matrix is built only for a Jacobian (zvode, or solve_ivp with an implicit
+            method).
         """
         # solve_time_evolution_equation() assumes a Schrodinger equation form dy/dt = (-i*A)y, where i = sqrt(-1) and A <==> the function input, e.g. a Hamiltonian matrix. 
         # Therfore, we must compensate this form by multiplying the lindbladian by i 
         assert(self.size == len(initial_supervector))
         dynamical_matrix = lambda t: self.get_matrix(t) * 1j
-<<<<<<< HEAD
-        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, **kwargs)
+        dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
+        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
 
     @property
     def dimension(self) -> int:
@@ -724,7 +683,3 @@ def _left_multiply(A: AnyMatrix, rho: np.ndarray) -> np.ndarray:
 def _right_multiply(rho: np.ndarray, A: AnyMatrix) -> np.ndarray:
     """ rho @ A as a dense array, for dense or sparse A (computed as (A^T rho^T)^T to keep sparse products sparse-dense). """
     return np.asarray(A.T @ rho.T).T
-=======
-        dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
-        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
->>>>>>> faster-math-3_ECM
