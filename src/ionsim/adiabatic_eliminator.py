@@ -18,7 +18,6 @@ from ionsim.basis import StandardBasis
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.energy_level import EnergyEigenstate, EnergyLevel
 from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator, Operator
-from ionsim.multi_operator import MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
@@ -122,7 +121,7 @@ class AdiabaticEliminator:
          self._max_secular_ratio) = self._build_effective_dissipator(
             full_dissipator, lindblad_channels, unchanged_lindblad, couplings_with_denominators)
 
-    # ---- Inputs ----
+    ### Inputs 
     @property
     def full_hamiltonian(self) -> Hamiltonian:
         """ The full Hamiltonian. """
@@ -160,7 +159,7 @@ class AdiabaticEliminator:
         """ See __init__. """
         return self._rwa_rate_cutoff
 
-    # ---- Results ----
+    ### Results 
     @property
     def effective_hamiltonian(self) -> Hamiltonian:
         """ Effective Hamiltonian on reduced_basis, in the original frame restricted to the kept states. """
@@ -344,7 +343,7 @@ class AdiabaticEliminator:
         Q_set = set(self._Q)
         static_diagonal = np.zeros(len(basis.states), dtype=complex)
         couplings_to_Q = {q: [] for q in self._Q}
-        for row, column, strength, rate, mod_function in _stored_entries(hamiltonian):
+        for row, column, strength, rate, mod_function in hamiltonian.stored_entries():
             if row == column:
                 if abs(rate) > SMALLEST_ENERGY_SCALE:
                     raise IonSimError(f"Diagonal Hamiltonian entry of {basis.states[row].name} oscillates at rate {rate}; "
@@ -397,7 +396,7 @@ class AdiabaticEliminator:
         decay_of_Q = np.zeros((len(Q), len(Q)), dtype=complex)  # sum_L L^dagger L on the eliminated block
         for operator in dissipator.lindblad_operators:
             channel, unchanged = [], []
-            for g, e, decay_amplitude, rate, mod_function in _stored_entries(operator):
+            for g, e, decay_amplitude, rate, mod_function in operator.stored_entries():
                 if mod_function is not None:
                     raise NotImplementedError("Modulated Lindblad operators are not supported.")
                 gammas[e] += abs(decay_amplitude)**2
@@ -593,20 +592,7 @@ class AdiabaticEliminator:
         return effective_dissipator, scattering_operators, float(dropped_rate), float(max_secular_ratio)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------------------------------------------
-def _stored_entries(operator: MultiOperator) -> list[tuple]:
-    """ The stored entries of a MultiOperator (or Hamiltonian), (row, column, strength, rate, mod_function), with the rate
-        in the operator's frame and sum_entries strength mod_function(t) e^{-i rate t} |row><column| = operator.get_matrix(t)
-        (mod_function None for an unmodulated term). The prefactor is included in strength. """
-    entries = operator.coo_entries
-    mod_functions = [mod_function for _, _, mod_function in operator.terms]
-    return [(int(row), int(column), complex(operator.prefactor * strength), float(rate), mod_functions[term])
-            for row, column, strength, rate, term
-            in zip(entries.rows, entries.columns, entries.strengths, entries.rates, entries.term_indices) if strength != 0]
-
-
+### Helper functions
 def _rate_key(rate: float, distinct_rates: list[float], resolution: float) -> float:
     """ rate, standardized as a dictionary key: two rates closer than resolution are equal up to floating-point error so they must give the same key.
 
