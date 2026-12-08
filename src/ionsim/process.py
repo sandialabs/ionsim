@@ -438,15 +438,10 @@ def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_
         if not levels_to_project: 
             raise IonSimError("Projection dictionary must include levels or states to project out. Received keys: {projection_input.keys()}") 
 
-        # Extract states to project from levels 
-        states_to_project = []
+        # Extract states to project from levels, each state once even if it contains several of the levels
         if full_basis is None:
             raise IonSimError(f"Specify full Hilbert space basis if providing levels instead of states to project out.")
-
-        for s in full_basis.states:
-            for l in levels_to_project:
-                if l in s.components:
-                    states_to_project.append(s)
+        states_to_project = [s for s in full_basis.states if any(l in s.components for l in levels_to_project)]
 
     # Build basis or retrieve 
     if reduced_basis is None:
@@ -454,6 +449,15 @@ def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_
         if full_basis is None:
             raise IonSimError(f"Specify full Hilbert space basis if not providing reduced basis.")
         reduced_basis = full_basis.build_subspace_basis_from_states_to_project(states_to_project)
+
+    # A StandardBasis is a product of levels, so removing an arbitrary set of states can leave a subspace it cannot represent. The
+    # reduced basis must have one state per remaining state; otherwise the process matrix would not match the basis it is stored in.
+    if full_basis is not None:
+        remaining_states = len(full_basis.states) - len(states_to_project)
+        if len(reduced_basis.states) != remaining_states:
+            raise IonSimError(f"Projecting out {len(states_to_project)} states leaves {remaining_states} states, but the reduced basis has "
+                              f"{len(reduced_basis.states)}. A StandardBasis is a product of levels, so the states to project out must "
+                              f"correspond to whole levels of the degrees of freedom. Use levels_to_project to project out such levels.")
     return (reduced_basis, states_to_project)
 
 def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list):

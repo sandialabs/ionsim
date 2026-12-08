@@ -370,6 +370,11 @@ class Lindbladian:
             raise IonSimError('Input error: Both Hamiltonian and Dissipator inputs are None')
 
     @property
+    def basis(self) -> StandardBasis:
+        """ The basis of the Hamiltonian and the dissipator, which __post_init__ checks to be the same. """
+        return (self.hamiltonian or self.dissipator).basis
+
+    @property
     def size(self):
         # Lindbladian size is N^2, corresponding to an N^2 x N^2 superoperator representation
         if self.hamiltonian and self.dissipator:
@@ -400,15 +405,33 @@ class Lindbladian:
         return lindbladian_function
     
     def get_matrix(self, t):
-        """ Build Lindbladian matrix at time t. """
+        """ Builds the N^2 x N^2 Lindbladian matrix at time t from Kronecker products. """
         return self.build_matrix_function(t)
 
+    def apply_to_supervector(self, supervector: Vector, t: float) -> Vector:
+        """ Apply the Lindbladian at time t to a supervector i.e., by multiplying rho by H and each L_k on the left with
+            right_multiply_by() (O rho) and on the right with left_multiply_by() (rho O), without forming their matrices:
+                L(t) rho = -i (H(t) rho - rho H(t)^dagger) + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } )
+        """
+        rho = self.basis.compute_density_matrix_from_supervector(supervector)
+        result = np.zeros(rho.shape, dtype=complex)
+        if self.hamiltonian:
+            H = self.hamiltonian
+            result += -1j * (H.right_multiply_by(rho, t) - H.left_multiply_by(rho, t, adjoint=True))
+        if self.dissipator:
+            for L in self.dissipator.lindblad_operators:
+                rho_Ldagger = L.left_multiply_by(rho, t, adjoint=True)                         # rho L^dagger
+                Ldagger_L_rho = L.right_multiply_by(L.right_multiply_by(rho, t), t, adjoint=True)  # L^dagger (L rho)
+                result += L.right_multiply_by(rho_Ldagger, t) - 0.5 * (Ldagger_L_rho + L.left_multiply_by(rho_Ldagger, t))
+        return self.basis.compute_supervector_from_density_matrix(result)
+
     def evolve_supervector(self, initial_supervector: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
-        """ Evolve a supervector by solving the time-dependent Lindblad master equation.
-            e.g. evolves supervector "y" using dy/dt = Ly, where L is the N^2 x N^2 dissipator matrix. 
+        """ Evolve a supervector by solving the time-dependent Lindblad master equation, dy/dt = L(t) y, with L(t) applied by
+            apply_to_supervector(). The N^2 x N^2 matrix is built only for zvode's Jacobian.
         """
         # solve_time_evolution_equation() assumes a Schrodinger equation form dy/dt = (-i*A)y, where i = sqrt(-1) and A <==> the function input, e.g. a Hamiltonian matrix. 
         # Therfore, we must compensate this form by multiplying the lindbladian by i 
         assert(self.size == len(initial_supervector))
         dynamical_matrix = lambda t: self.get_matrix(t) * 1j
-        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, **kwargs)
+        dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
+        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
