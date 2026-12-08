@@ -10,11 +10,12 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import numpy as np
+import warnings
 from typing import Any, Callable
 from scipy.integrate import trapezoid as trapz
 import itertools as it
 from concurrent.futures import ProcessPoolExecutor
-from scipy.integrate import odeint, solve_ivp, ode
+from scipy.integrate import odeint, solve_ivp, ode, ODEintWarning
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse import kron as skron 
@@ -79,6 +80,7 @@ def solve_ode(right_hand_side: Callable, initial_vector: Vector, duration: float
 
 
 def solve_time_evolution_equation(interaction_function: Callable, initial_state_vector: Vector, duration: float,
+<<<<<<< HEAD
     time_evals: Vector | None = None, ode_solver: str = 'odeintz', **solver_options):
     """ Solve dy/dt = -i A(t) y, the time-dependent Schrodinger equation (A = H) or the vectorized Lindblad master equation
         (A = i L), with A(t) = interaction_function(t). See solve_ode for the solvers and solver_options. """
@@ -91,6 +93,22 @@ def solve_time_evolution_equation(interaction_function: Callable, initial_state_
 
     return solve_ode(right_hand_side, initial_state_vector, duration, time_evals, ode_solver, jacobian=jacobian, **solver_options)
 
+=======
+    time_evals: Vector | None = None, ode_solver: str = 'odeintz', apply: Callable | None = None, **kwargs):
+    """Solve the time-dependent Schrodinger equation or the vectorized Lindblad master equation, dy/dt = -i A(t) y.
+        - interaction_function(t) returns the matrix A(t).
+        - apply(y, t), if given, returns A(t) y without forming A(t), and the solvers use it for the right-hand side. zvode still
+            uses A(t) for its Jacobian.
+    """
+    if ode_solver == 'odeintz':
+        return OdeIntz(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+    elif ode_solver == 'solve_ivp':
+        return SolveIvp(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+    elif ode_solver == 'zvode':
+        return ZVODE(interaction_function, initial_state_vector, duration, time_evals, apply=apply, **kwargs).solve()
+    else:
+        raise IonSimError(f'ODE solver {ode_solver} is not implemented.')
+>>>>>>> faster-math-3_ECM
 
 @dataclass(frozen=True, eq=False)
 class OdeSolver(ABC):
@@ -99,6 +117,7 @@ class OdeSolver(ABC):
     initial_vector: Vector
     duration: float
     time_evals: Vector | None
+<<<<<<< HEAD
     jacobian: Callable | None = None
     solver_options: dict = field(default_factory=dict)
 
@@ -107,6 +126,15 @@ class OdeSolver(ABC):
         if self.initial_vector is None:
             raise IonSimError("An initial vector is required to solve the ODE.")
         return np.array(self.initial_vector, dtype='complex').ravel()
+=======
+    apply: Callable | None = field(default=None, kw_only=True)
+
+    def apply_interaction(self, y: Vector, t: float) -> Vector:
+        """A(t) y, by apply(y, t) when given, and otherwise by the matrix A(t)."""
+        if self.apply is None:
+            return self.interaction_function(t).dot(y)
+        return self.apply(y, t)
+>>>>>>> faster-math-3_ECM
 
     @abstractmethod
     def solve(self):
@@ -119,6 +147,7 @@ class OdeIntz(OdeSolver):
         jacobian is not used. Note: odeint starts the integration at time_evals[0]. """
     def solve(self):
         """Solves the ODE."""
+<<<<<<< HEAD
         options = dict(self.solver_options)
         user_full_output = options.pop('full_output', False)
         times = np.linspace(0, self.duration, 4) if self.time_evals is None else np.asarray(self.time_evals)
@@ -132,11 +161,22 @@ class OdeIntz(OdeSolver):
                               f"larger mxstep (default 500 steps per output interval), more time_evals, or another ode_solver.")
         if user_full_output:
             return list(times), [y for y in result], info
+=======
+        def right_hand_side(y, t):
+            return -1j * self.apply_interaction(y, t)
+        if self.time_evals is None:
+            times = np.linspace(0, self.duration, 4)
+        else:
+            times = self.time_evals
+        y0 = np.array(self.initial_vector, dtype='complex')
+        result = odeintz(right_hand_side, y0, times)
+>>>>>>> faster-math-3_ECM
         return list(times), [y for y in result]
 
 
 @dataclass(frozen=True, eq=False)
 class SolveIvp(OdeSolver):
+<<<<<<< HEAD
     """ scipy's solve_ivp routine. Default method RK45 with rtol = 1e-3 and atol = 1e-6 (scipy defaults); pass e.g.
         method='DOP853', rtol=1e-10 for accurate results. """
     IMPLICIT_METHODS = ('Radau', 'BDF', 'LSODA')
@@ -149,6 +189,18 @@ class SolveIvp(OdeSolver):
         result = solve_ivp(self.right_hand_side, (0, self.duration), self.y0, t_eval=self.time_evals, **options)
         if not result.success:
             raise IonSimError(f"solve_ivp integration failed: {result.message}")
+=======
+    """Python's solve_ivp routine."""
+    atol: float = 1e-6
+    rtol: float = 1e-3
+
+    def solve(self):
+        """Solves the ODE."""
+        def right_hand_side(t, y):
+            return -1j * self.apply_interaction(y, t)
+        y0 = np.array(self.initial_vector, dtype='complex')
+        result = solve_ivp(right_hand_side, (0, self.duration), y0, t_eval=self.time_evals, atol=self.atol, rtol=self.rtol)
+>>>>>>> faster-math-3_ECM
         return list(result['t']), [result['y'][:, i] for i in range(len(result['t']))]
 
 
@@ -167,6 +219,7 @@ class ZVODE(OdeSolver):
                 raise IonSimError(f"The last of time_evals ({time_evals[-1]}) must equal the duration ({self.duration}) for zvode.")
         options = {**self.DEFAULT_OPTIONS, **self.solver_options}
 
+<<<<<<< HEAD
         integrator = ode(self.right_hand_side, self.jacobian)
         integrator.set_integrator('zvode', with_jacobian=self.jacobian is not None, **options)
         integrator.set_initial_value(self.y0, time_evals[0])
@@ -177,6 +230,35 @@ class ZVODE(OdeSolver):
                 raise IonSimError(f"zvode integration failed at t = {t} (return code {integrator.get_return_code()}).")
             intermediate_states.append(integrator.y.copy())
         return list(time_evals), intermediate_states
+=======
+        n_states = len(self.initial_vector)
+        hamiltonian = self.interaction_function
+        t_final = self.duration
+        initial_state = self.initial_vector
+
+        if initial_state is None:
+            initial_state = np.zeros(n_states)
+            initial_state[0] = 1.
+
+        intermediate_states = [initial_state]
+        def schrodinger(t, y):
+            return -1.0j * self.apply_interaction(y, t)
+        def jacobian(t, y):
+            tempham = hamiltonian(t)
+            if sparse.issparse(tempham):
+                return -1.0j * tempham.todense()
+            else:
+                return -1.0j * tempham
+        r = ode(schrodinger, jacobian)
+        r.set_integrator('zvode', method='adams', with_jacobian=True, atol = self.atol, rtol = self.rtol, nsteps=self.nsteps) # use method='bdf' for stiff ode
+        r.set_initial_value(initial_state, 0)
+        for k, t in enumerate(time_evals[1:], start=1):
+            r.integrate(t)
+            intermediate_states += [r.y]
+            if not r.successful():
+                raise RuntimeError(f"Integration failed at t={t}")
+        return self.time_evals, intermediate_states
+>>>>>>> faster-math-3_ECM
 
 # working version
 # @dataclass(frozen=True, eq=False)
@@ -351,7 +433,15 @@ def odeintz(func, z0, t, **kwargs):
         # a np.float64 view of that array.
         return np.asarray(dzdt, dtype=np.complex128).view(np.float64)
 
-    result = odeint(realfunc, z0.view(np.float64), t, **kwargs)
+    # odeint warns, and returns values that are not solutions, when it stops early: e.g., after mxstep steps (500 by default)
+    # between two output times. Raise instead.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', ODEintWarning)
+        try:
+            result = odeint(realfunc, z0.view(np.float64), t, **kwargs)
+        except ODEintWarning as warning:
+            raise IonSimError(f'The ODE solver did not reach the end of the evolution: {warning} '
+                              'Pass more time_evals, or use another ode_solver.') from None
 
     if kwargs.get('full_output', False):
         z = result[0].view(np.complex128)

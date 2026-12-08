@@ -22,7 +22,7 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.multi_operator import MultiOperator, to_MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.atomic_internal_energy_level import AtomicInternalEnergyLevel, SinkLevel
-from ionsim.atomic_internal_energy_level import compute_multipole_amplitude, reduced_dipole_matrix_element, _orbital_reduction_factor
+from ionsim.atomic_internal_energy_level import compute_multipole_amplitude, electric_multipole_order, reduced_matrix_element_sign
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 
@@ -370,12 +370,7 @@ class DissipatorSpontaneousEmission(Dissipator):
 
         Each element has the same magnitude as the corresponding secular operator, so sum_{k,q} L^dagger L has the same
         diagonal (the decay rates). The relative signs keep the interference between paths that emit the same photon,
-        which the secular operators drop. This is what adiabatic elimination of far-detuned excited states needs:
-        scattered photons are then all near the laser frequency, so paths through different excited sublevels and
-        fine-structure manifolds interfere (Raman and Rayleigh scattering). The sign of <J_g||T^(k)||J_e> is that of the
-        (tabulated or derived) reduced dipole element for E1, and of the LS orbital reduction factor for E2.
-        In a frame, each element keeps its own rotating-frame phase, so the coherent operators are also exact (no secular
-        approximation) for direct simulation, at the cost of fast oscillating terms. Decay to the sink stays per path.
+        which the secular operators drop. Adiabatic elimination of far-detuned excited states needs interference information.
 
         Args:
             basis: The system basis.
@@ -390,8 +385,7 @@ class DissipatorSpontaneousEmission(Dissipator):
             multipole_orders: Optional {(excited term symbol, ground term symbol): 1 or 2} overriding the parity-based
                 multipole order of a decay channel, e.g. {('[3/2]1/2', 'D3/2'): 1}.
             coherent_channels: One operator per (ground manifold, k, q) channel with signed amplitudes (see above)
-                instead of one per path.
-
+                instead of one per manifold-to-manifold path.
         """
         if frame_energies is None:
             frame_energies = [0.] * len(basis.states)
@@ -422,22 +416,28 @@ class DissipatorSpontaneousEmission(Dissipator):
                     raise IonSimError(f"decay_to_sink requires exactly one SinkLevel in each selected dof, found {len(sinks)}. "
                                       f"Build the structure with AtomicStructure.from_species(..., include_sink=True).")
 
+            channels = {}  # (ground term symbol, k, q) -> coherent lowering matrix of this DOF
             def add_decay(to_index: int, from_index: int, rate: float):
+                """ Appends list of lindblad operators """ 
                 lowering_matrix = np.zeros((dimension, dimension))
                 lowering_matrix[to_index, from_index] = np.sqrt(rate)
                 lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(lowering_matrix, [dof]), 0.))
 
             channels = {}  # (ground term symbol, k, q) -> coherent lowering matrix of this DOF
             for e_level in excited:
+                # Compute decay amplitude and then rate |amp|^2 for each decay pathway 
                 amplitudes = cls._decay_amplitudes(e_level, ground, require_paths=not decay_to_sink, multipole_orders=multipole_orders)
                 rates = [(g_level, abs(amplitude)**2) for g_level, _, _, amplitude in amplitudes]
                 if coherent_channels:
+                    # Bookkeep decays by signed amplitude
                     for g_level, k, q, amplitude in amplitudes:
                         matrix = channels.setdefault((g_level.term_symbol, k, q), np.zeros((dimension, dimension)))
                         matrix[level_index[g_level.name], level_index[e_level.name]] += amplitude
                 else:
+                    # Bookkeep decays by rate 
                     for g_level, rate in rates:
                         add_decay(level_index[g_level.name], level_index[e_level.name], rate)
+
                 if decay_to_sink:
                     remaining = 1. / e_level.lifetime - sum(rate for _, rate in rates)
                     if remaining > NUMERICAL_EQUIVALENCE_THRESHOLD / e_level.lifetime:
@@ -446,14 +446,26 @@ class DissipatorSpontaneousEmission(Dissipator):
                 if np.any(np.abs(matrix) > 0.):
                     lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(matrix, [dof]), 0.))
 
+            for matrix in channels.values():
+                if np.any(np.abs(matrix) > 0.):
+                    lindblad_operators.append(CouplingOperator.from_matrix(basis, basis.enlarge_matrix(matrix, [dof]), 0.))
+
         return cls(basis, lindblad_operators, frame_energies, sparse)
 
+<<<<<<< HEAD
     @classmethod
     def _decay_rates(cls, e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
                      require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
         """ Decay rates (1/s) from e_level to each ground level, one entry per (ground level, polarization q) path.
+=======
+    @staticmethod
+    def _decay_amplitudes(e_level: AtomicInternalEnergyLevel, ground_levels: list[AtomicInternalEnergyLevel],
+                          require_paths: bool = True, multipole_orders: dict[tuple[str, str], int] | None = None) -> list[tuple]:
+        """ A list of tuples -- signed decay amplitudes (1/sqrt(s)) from e_level, one tuple (ground level, k, q, amplitude) per path, with
+            |amplitude|^2 the partial decay rate of that path (see from_atomic_structure_data).
+>>>>>>> faster-math-3_ECM
 
-            Raises if there are no paths and require_paths is True.
+            Raises if there are no paths and require_paths is True. 
         """
         return [(g_level, abs(amplitude)**2) for g_level, _, _, amplitude
                 in cls._decay_amplitudes(e_level, ground_levels, require_paths, multipole_orders)]
@@ -476,7 +488,7 @@ class DissipatorSpontaneousEmission(Dissipator):
         for g_level in ground_levels:
             k = _decay_multipole_order(e_level, g_level, multipole_orders)
             orders[g_level.term_symbol] = k
-            sign = _reduced_element_sign(g_level, e_level, k)
+            sign = reduced_matrix_element_sign(g_level, e_level, k)
             for q in range(-k, k + 1):
                 amplitude = compute_multipole_amplitude(g_level, e_level, k, q)
                 if abs(amplitude) > NUMERICAL_EQUIVALENCE_THRESHOLD:
@@ -516,41 +528,11 @@ class DissipatorSpontaneousEmission(Dissipator):
                               f"{sorted(e_level.branching_ratios) if e_level.branching_ratios else None}.")
         return rates
 
-
-def _reduced_element_sign(g_level: AtomicInternalEnergyLevel, e_level: AtomicInternalEnergyLevel, k: int) -> float:
-    """ Sign of <J_g||T^(k)||J_e>: that of the tabulated or derived reduced dipole element for E1, otherwise of the LS
-        orbital reduction factor; +1 if neither is available or the factor vanishes. """
-    if k == 1:
-        try:
-            element = reduced_dipole_matrix_element(g_level, e_level)
-        except IonSimError:
-            element = None
-        if element is not None and element != 0.:
-            return float(np.sign(element))
-    if hasattr(g_level, 'l') and hasattr(e_level, 'l'):
-        factor = float(_orbital_reduction_factor(g_level, e_level, k))
-        if factor != 0.:
-            return float(np.sign(factor))
-    return 1.
-
-
-def _parity_of_ls_coupled_level(level: AtomicInternalEnergyLevel) -> int | None:
-    """ Parity (+1 or -1) of an LS-coupled level, taken as (-1)^L; None if the level has no L (e.g. j1l2 coupling).
-
-        (-1)^L equals the configuration parity (-1)^(sum of electron l) for one valence electron and for configurations
-        such as sp and sd, which covers the current species configs. It is not general (e.g. p^2 3P has L = 1 but even
-        parity); use multipole_orders for such levels.
-    """
-    l = getattr(level, 'l', None)
-    return None if l is None else (-1)**int(round(l))
-
-
-def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicInternalEnergyLevel,
-                           multipole_orders: dict[tuple[str, str], int] | None) -> int:
+def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicInternalEnergyLevel, multipole_orders: dict[tuple[str, str], int] | None) -> int:
     """ Electric multipole order of the decay e_level -> g_level: 1 (E1) or 2 (E2).
 
         An entry (excited term symbol, ground term symbol) in multipole_orders takes precedence. Otherwise the order follows
-        parity: E1 if it changes, E2 if not. If either parity is unknown, E1 is assumed.
+            parity: E1 if it changes, E2 if not. If either parity is unknown (e.g. j1l2-coupled levels), E1 is assumed.
     """
     if multipole_orders is not None:
         if not isinstance(multipole_orders, dict):
@@ -562,10 +544,8 @@ def _decay_multipole_order(e_level: AtomicInternalEnergyLevel, g_level: AtomicIn
                 raise IonSimError(f"multipole_orders values must be 1 (E1) or 2 (E2), got {k} for "
                                   f"({e_level.term_symbol!r}, {g_level.term_symbol!r}).")
             return k
-    e_parity, g_parity = _parity_of_ls_coupled_level(e_level), _parity_of_ls_coupled_level(g_level)
-    if e_parity is None or g_parity is None or e_parity != g_parity:
-        return 1
-    return 2
+    k = electric_multipole_order(g_level, e_level)
+    return 1 if k is None else k
 
 
 @dataclass(frozen=True, eq=False)
@@ -587,6 +567,11 @@ class Lindbladian:
 
         if self.hamiltonian is None and self.dissipator is None:
             raise IonSimError('Input error: Both Hamiltonian and Dissipator inputs are None')
+
+    @property
+    def basis(self) -> StandardBasis:
+        """ The basis of the Hamiltonian and the dissipator, which __post_init__ checks to be the same. """
+        return (self.hamiltonian or self.dissipator).basis
 
     @property
     def size(self):
@@ -621,17 +606,35 @@ class Lindbladian:
         return lindbladian_function
     
     def get_matrix(self, t):
-        """ Build Lindbladian matrix at time t. """
+        """ Builds the N^2 x N^2 Lindbladian matrix at time t from Kronecker products. """
         return self.build_matrix_function(t)
 
+    def apply_to_supervector(self, supervector: Vector, t: float) -> Vector:
+        """ Apply the Lindbladian at time t to a supervector i.e., by multiplying rho by H and each L_k on the left with
+            right_multiply_by() (O rho) and on the right with left_multiply_by() (rho O), without forming their matrices:
+                L(t) rho = -i (H(t) rho - rho H(t)^dagger) + sum_k ( L_k(t) rho L_k(t)^dagger - 1/2 { L_k(t)^dagger L_k(t), rho } )
+        """
+        rho = self.basis.compute_density_matrix_from_supervector(supervector)
+        result = np.zeros(rho.shape, dtype=complex)
+        if self.hamiltonian:
+            H = self.hamiltonian
+            result += -1j * (H.right_multiply_by(rho, t) - H.left_multiply_by(rho, t, adjoint=True))
+        if self.dissipator:
+            for L in self.dissipator.lindblad_operators:
+                rho_Ldagger = L.left_multiply_by(rho, t, adjoint=True)                         # rho L^dagger
+                Ldagger_L_rho = L.right_multiply_by(L.right_multiply_by(rho, t), t, adjoint=True)  # L^dagger (L rho)
+                result += L.right_multiply_by(rho_Ldagger, t) - 0.5 * (Ldagger_L_rho + L.left_multiply_by(rho_Ldagger, t))
+        return self.basis.compute_supervector_from_density_matrix(result)
+
     def evolve_supervector(self, initial_supervector: Vector, duration: float, time_evals: Vector | None = None, **kwargs):
-        """ Evolve a supervector by solving the time-dependent Lindblad master equation.
-            e.g. evolves supervector "y" using dy/dt = Ly, where L is the N^2 x N^2 dissipator matrix. 
+        """ Evolve a supervector by solving the time-dependent Lindblad master equation, dy/dt = L(t) y, with L(t) applied by
+            apply_to_supervector(). The N^2 x N^2 matrix is built only for zvode's Jacobian.
         """
         # solve_time_evolution_equation() assumes a Schrodinger equation form dy/dt = (-i*A)y, where i = sqrt(-1) and A <==> the function input, e.g. a Hamiltonian matrix. 
         # Therfore, we must compensate this form by multiplying the lindbladian by i 
         assert(self.size == len(initial_supervector))
         dynamical_matrix = lambda t: self.get_matrix(t) * 1j
+<<<<<<< HEAD
         return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, **kwargs)
 
     @property
@@ -721,3 +724,7 @@ def _left_multiply(A: AnyMatrix, rho: np.ndarray) -> np.ndarray:
 def _right_multiply(rho: np.ndarray, A: AnyMatrix) -> np.ndarray:
     """ rho @ A as a dense array, for dense or sparse A (computed as (A^T rho^T)^T to keep sparse products sparse-dense). """
     return np.asarray(A.T @ rho.T).T
+=======
+        dynamical_action = lambda y, t: self.apply_to_supervector(y, t) * 1j
+        return solve_time_evolution_equation(dynamical_matrix, initial_supervector, duration, time_evals, apply=dynamical_action, **kwargs)
+>>>>>>> faster-math-3_ECM
