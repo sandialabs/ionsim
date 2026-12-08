@@ -13,7 +13,8 @@ import numpy as np
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.energy_level import EnergyEigenstate
 from ionsim.basis import StandardBasis
-from ionsim.operators import CouplingOperator, EnergyShiftOperator, GeneralOperator
+from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator
+from ionsim.ionsim_error import IonSimError
 from ionsim.testing import assert_array_close
 from ionsim.state import State
 from ionsim.hamiltonian import Hamiltonian 
@@ -71,7 +72,38 @@ class TestOperator(unittest.TestCase):
 
         probabilities = psi_t.compute_basis_state_probabilities()
         expected_00_probability = 1. 
-        self.assertAlmostEqual(probabilities[0], expected_00_probability, places=6) 
+        self.assertAlmostEqual(probabilities[0], expected_00_probability, places=6)
+
+    def test_duplicate_elements_raise(self):
+        """ Test that an operator with two elements at the same (row_state, column_state) position raises an error. Without this
+            check, duplicate couplings had their strengths and their oscillation rates summed (so exp(-i w t) became exp(-2i w t)),
+            and duplicate energy shifts kept only the last strength. """
+        state_00, state_01, state_10, _ = self.basis.states
+        rate = 2*np.pi*1e5
+        coupling = Coupling(row_state=state_10, column_state=state_00, strength=1., oscillation_rate=rate)
+        same_position_coupling = Coupling(row_state=state_10, column_state=state_00, strength=2., oscillation_rate=rate)
+        shift = EnergyShift(row_state=state_01, column_state=state_01, strength=1.)
+        same_position_shift = EnergyShift(row_state=state_01, column_state=state_01, strength=2.)
+        cases = {
+            'CouplingOperator': lambda: CouplingOperator(self.basis, [coupling, same_position_coupling]),
+            'EnergyShiftOperator': lambda: EnergyShiftOperator(self.basis, [shift, same_position_shift]),
+            'GeneralOperator': lambda: GeneralOperator(self.basis, [shift, coupling, same_position_coupling]),
+            'same element twice': lambda: CouplingOperator(self.basis, [coupling, coupling]),
+        }
+        for name, build in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(IonSimError, 'more than one element'):
+                    build()
+
+    def test_elements_at_distinct_positions_allowed(self):
+        """ Test that the duplicate check does not reject elements that share a state but sit at different positions: a coupling and
+            its transpose position, and an energy shift on a state that also has couplings. """
+        matrix = np.array([[0., 1.], [2., 0.]])  # both (0, 1) and (1, 0) are nonzero
+        coupling_op = CouplingOperator.from_matrix(self.basis, matrix, 0., current_dofs=[self.spin_a])
+        assert_array_close(coupling_op.static_matrix.toarray(), np.kron(matrix, np.eye(2)))
+        general_matrix = matrix + np.diag([3., -1.])
+        general_op = GeneralOperator.from_matrix(self.basis, general_matrix, current_dofs=[self.spin_a])
+        assert_array_close(general_op.static_matrix.toarray(), np.kron(general_matrix, np.eye(2)))
 
 
 if __name__ == '__main__':
