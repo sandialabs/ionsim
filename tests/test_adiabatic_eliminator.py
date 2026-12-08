@@ -224,10 +224,10 @@ class TestLambdaSystem(unittest.TestCase):
         self.assertEqual([level.name for level in effective_model.levels_to_eliminate], [self.e.name])
         self.assertEqual(effective_model.validity_threshold, 0.05)
         self.assertIsNone(effective_model.time_average_oscillating_shifts)
-        # numerical tolerance: config.RELATIVE_FREQUENCY_RESOLUTION times the largest (optical, ~5e15 rad/s) frequency
-        self.assertTrue(1. < effective_model.rate_tolerance < 1e3, effective_model.rate_tolerance)
+        # numerical frequency resolution: config.RELATIVE_FREQUENCY_RESOLUTION times the largest (optical, ~5e15 rad/s) frequency
+        self.assertTrue(1. < effective_model.frequency_resolution < 1e3, effective_model.frequency_resolution)
         for name in ('effective_hamiltonian', 'effective_dissipator', 'light_shifts', 'full_hamiltonian', 'full_dissipator',
-                     'rate_tolerance', 'time_average_oscillating_shifts'):
+                     'frequency_resolution', 'time_average_oscillating_shifts'):
             with self.assertRaises(AttributeError):
                 setattr(effective_model, name, None)
         with self.assertRaises(ValueError):
