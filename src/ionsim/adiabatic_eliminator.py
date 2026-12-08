@@ -20,7 +20,7 @@ from ionsim.energy_level import EnergyEigenstate, EnergyLevel
 from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator
 from ionsim.multi_operator import MultiOperator
 from ionsim.hamiltonian import Hamiltonian
-from ionsim.lindbladian import Dissipator
+from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import SMALLEST_ENERGY_SCALE, RELATIVE_FREQUENCY_RESOLUTION
 
@@ -59,8 +59,9 @@ class AdiabaticEliminator:
         """ - full_hamiltonian: Hamiltonian on a StandardBasis.
             - levels_to_eliminate: levels to eliminate, matched by name in every AtomicStructure DOF (so the same levels of
                 identical atoms are eliminated too). Every basis state containing one of them is eliminated.
-            - full_dissipator: optional Dissipator on the same basis and frame as the Hamiltonian; elements out of eliminated
-                states must be decays into kept states.
+            - full_dissipator: optional Dissipator on the same basis and frame as the Hamiltonian. Its elements out of
+                eliminated states must be decays into lower-lying kept states; any other element on an eliminated state
+                (decay among or into eliminated states, their dephasing, or excitation out of them) raises.
             - validity_threshold: largest accepted value of the small parameters of the approximations (class docstring).
             - time_average_oscillating_shifts: None (default) time-averages an oscillating diagonal term only if
                 epsilon <= validity_threshold and keeps it as a modulated energy shift otherwise; True averages all of them
@@ -68,6 +69,11 @@ class AdiabaticEliminator:
             - rwa_rate_cutoff: if given (rad/s), drop effective Hamiltonian terms faster than this, e.g. cross terms of two
                 Raman beams near twice the qubit frequency, which make the effective model stiff (see dropped_fast_terms).
         """
+        for name, value, expected in (('full_hamiltonian', full_hamiltonian, Hamiltonian), ('full_dissipator', full_dissipator, Dissipator)):
+            if not (isinstance(value, expected) or (name == 'full_dissipator' and value is None)):
+                hint = (f"; pass lindbladian.{name.removeprefix('full_')} for a Lindbladian" if isinstance(value, Lindbladian)
+                        else "")
+                raise IonSimError(f"{name} must be a {expected.__name__}, got {type(value).__name__}{hint}.")
         if not (time_average_oscillating_shifts is None or isinstance(time_average_oscillating_shifts, (bool, np.bool_))):
             raise IonSimError(f"time_average_oscillating_shifts must be None, True or False, got {time_average_oscillating_shifts!r}.")
         if not isinstance(full_hamiltonian.basis, StandardBasis):
@@ -397,11 +403,17 @@ class AdiabaticEliminator:
                     raise NotImplementedError("Modulated Lindblad operators are not supported.")
                 gammas[e] += abs(decay_amplitude)**2
                 if e in Q_set and g in P_set:
+                    if basis.states[g].energy >= basis.states[e].energy:
+                        raise NotImplementedError(f"The Lindblad element {basis.states[e].name} -> {basis.states[g].name} out of "
+                                                  f"an eliminated state is not an emission (the kept state is not lower); "
+                                                  f"eliminated states must decay into lower-lying kept states.")
                     channel.append((g, e, decay_amplitude, rate))
                 elif e in Q_set and g in Q_set:
-                    if g != e:
-                        raise NotImplementedError(f"Decay among eliminated states ({basis.states[e].name} -> "
-                                                  f"{basis.states[g].name}) is not supported.")
+                    if g == e:
+                        raise NotImplementedError(f"Dephasing of the eliminated state {basis.states[e].name} (a diagonal Lindblad "
+                                                  f"element) is not supported: it is not a decay into kept states.")
+                    raise NotImplementedError(f"Decay among eliminated states ({basis.states[e].name} -> "
+                                              f"{basis.states[g].name}) is not supported.")
                 elif e in P_set and g in Q_set:
                     raise NotImplementedError(f"Decay from a kept state into an eliminated state ({basis.states[e].name} -> "
                                               f"{basis.states[g].name}) is not supported.")

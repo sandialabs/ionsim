@@ -21,7 +21,7 @@ from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.laser import Laser
 from ionsim.polarization import LinearPolarization, CircularPolarization
-from ionsim.lindbladian import DissipatorSpontaneousEmission, Lindbladian
+from ionsim.lindbladian import Dissipator, DissipatorSpontaneousEmission, Lindbladian
 from ionsim.operators import CouplingOperator, EnergyShiftOperator
 from ionsim.ionsim_error import IonSimError
 
@@ -253,6 +253,25 @@ class TestLambdaSystem(unittest.TestCase):
             effective_model.light_shift_of_state(effective_model.eliminated_states[0])
         with self.assertRaisesRegex(IonSimError, 'out of range'):
             effective_model.light_shift_of_state(2)
+
+    def test_invalid_inputs(self):
+        """ Inputs of the wrong type, and dissipator elements on eliminated states other than decay into lower-lying kept
+            states (which the method does not describe), raise. """
+        H, D = self.hamiltonian(self.frame), self.dissipator(self.frame)
+        with self.assertRaisesRegex(IonSimError, 'lindbladian.dissipator'):
+            AdiabaticEliminator(H, [self.e], Lindbladian(H, D))
+        with self.assertRaisesRegex(IonSimError, 'full_dissipator must be a Dissipator, got list'):
+            AdiabaticEliminator(H, [self.e], D.lindblad_operators)
+        with self.assertRaisesRegex(IonSimError, 'full_hamiltonian must be a Hamiltonian'):
+            AdiabaticEliminator(D, [self.e])
+        dephasing = Dissipator(self.basis, [EnergyShiftOperator.from_vector(self.basis, [0., 0., np.sqrt(1e6)])], self.frame)
+        with self.assertRaisesRegex(NotImplementedError, 'Dephasing of the eliminated state'):
+            AdiabaticEliminator(H, [self.e], dephasing)
+        # |e><g1| out of an eliminated g1 into the kept, higher-lying e: an excitation, not an emission
+        excitation = np.zeros((3, 3), dtype=complex); excitation[2, 1] = np.sqrt(1e6)
+        upward = Dissipator(self.basis, [CouplingOperator.from_matrix(self.basis, excitation, 0.)], self.frame)
+        with self.assertRaisesRegex(NotImplementedError, 'not an emission'):
+            AdiabaticEliminator(H, [self.g1], upward)
 
 
 class TestFullVersusEffective(unittest.TestCase):
