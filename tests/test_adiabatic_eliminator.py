@@ -12,6 +12,7 @@ import unittest
 
 import numpy as np
 from scipy import constants as const
+from scipy.linalg import expm
 
 from ionsim.adiabatic_eliminator import AdiabaticEliminator
 from ionsim.atomic_internal_energy_level import reduced_dipole_matrix_element
@@ -259,7 +260,12 @@ class TestLambdaSystem(unittest.TestCase):
 class TestFullVersusEffective(unittest.TestCase):
     """ Neutral 171Yb, 556 nm Raman transition between the 1S0 nuclear-spin states through 3P1, detuned by 1 GHz from
         F' = 3/2. The 3P1 lifetime is artifically shortened 1000x (Gamma = 2 pi x 182 MHz) so that scattering is significant within
-        the simulated time and the complex denominators (Gamma/Delta ~ 0.2) are tested. """
+        the simulated time and the complex denominators (Gamma/Delta ~ 0.2) are tested.
+
+        The frame rotates the 3P1 states at the laser frequency. Both beams have one frequency and the 1S0 states are
+        degenerate, so the full Lindbladian is time-independent there and its evolution is the exact exp(L t) (an ODE
+        solution has to follow the GHz excited-state coherences, ~30 s). The effective model is evolved with
+        Lindbladian.evolve_supervector. """
 
     def test_master_equation_dynamics(self):
         base = AtomicStructure.from_species(species='171Yb', term_symbols=['S0', 'P1'])
@@ -269,9 +275,9 @@ class TestFullVersusEffective(unittest.TestCase):
         ground = [l for l in atom.energy_levels if l.term_symbol == 'S0']
         excited = [l for l in atom.energy_levels if l.term_symbol == 'P1']
         basis = StandardBasis([atom])
-        frame = [-state.energy for state in basis.states]
         F32 = next(l for l in excited if l.name == 'P1,3/2,3/2')
         frequency = F32.energy - ground[0].energy + TPI * 1e9
+        frame = [-state.energy if state.components[0] in ground else -(ground[0].energy + frequency) for state in basis.states]
         power = 0.1e-3
         waist = 20.0e-6
         sigma = Laser.gaussian_from_frequency(frequency, power, waist, Z, CircularPolarization('+'), 0.)
@@ -287,13 +293,18 @@ class TestFullVersusEffective(unittest.TestCase):
 
         times = np.linspace(0., 0.5e-6, 6)
         rho0 = np.zeros((len(basis.states),) * 2, dtype=complex); rho0[0, 0] = 1.
-        full = evolve(Lindbladian(H, D), rho0, times)
-        effective = evolve(Lindbladian(effective_model.effective_hamiltonian, effective_model.effective_dissipator), rho0[:2, :2], times)
+        full_lindbladian = Lindbladian(H, D)
+        L = np.asarray(full_lindbladian.get_matrix(0.))
+        np.testing.assert_allclose(np.asarray(full_lindbladian.get_matrix(times[-1])), L, rtol=0., atol=1e-12 * np.abs(L).max())
+
+        rho0_vector = basis.compute_supervector_from_density_matrix(rho0)
+        full_dynamics = [basis.compute_density_matrix_from_supervector(expm(L * t) @ rho0_vector) for t in times]
+        effective_dynamics = evolve(Lindbladian(effective_model.effective_hamiltonian, effective_model.effective_dissipator), rho0[:2, :2], times)
         kept = [basis.states.index(state) for state in effective_model.kept_states]
         self.assertEqual(kept, [0, 1])
         # the dynamics are nontrivial: population transfer and decoherence
-        self.assertGreater(effective[-1][1, 1].real, 0.1)
-        for rho_full, rho_eff in zip(full, effective):
+        self.assertGreater(effective_dynamics[-1][1, 1].real, 0.1)
+        for rho_full, rho_eff in zip(full_dynamics, effective_dynamics):
             np.testing.assert_allclose(rho_full[np.ix_(kept, kept)], rho_eff, atol=2e-3)  # excited population ~5e-4
             self.assertAlmostEqual(np.trace(rho_eff).real, 1., places=7)
 
