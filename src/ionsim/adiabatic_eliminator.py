@@ -57,7 +57,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Callable, NamedTuple
+from typing import Callable
 
 import numpy as np
 
@@ -133,32 +133,34 @@ class AdiabaticEliminator:
         self._time_average_oscillating_shifts = None if time_average_oscillating_shifts is None else bool(time_average_oscillating_shifts)
         self._rwa_rate_cutoff = rwa_rate_cutoff
 
-        # 2. Split the basis into kept states P and eliminated states Q, and build the reduced basis
-        self._partition = partition = self._partition_basis(full_hamiltonian, self._levels_to_eliminate)
+        # 2. Split the basis into kept states P (in reduced-basis order) and eliminated states Q, and build the reduced basis
+        self._basis = full_hamiltonian.basis
+        self._P, self._Q, self._reduced_basis = self._partition_basis()
+        self._reduced_index = {p: a for a, p in enumerate(self._P)}  # full-basis index of a kept state -> reduced index
+        self._frame = np.asarray(full_hamiltonian.rotating_frame_energies, dtype=float)
+        self._reduced_frame = [float(self._frame[p]) for p in self._P]
 
         # 3. Determine frequency resolution: rates closer than it are treated as equal
-        self._frequency_resolution = resolution = self._compute_frequency_resolution(full_hamiltonian, full_dissipator, partition)
+        self._frequency_resolution = self._compute_frequency_resolution()
 
         # 4. Read the Hamiltonian: energies, terms among kept states, and couplings to eliminated states
-        hamiltonian_terms = self._read_hamiltonian(full_hamiltonian, partition)
+        energies, modulated_diagonals, passthrough_couplings, couplings_to_Q = self._read_hamiltonian()
 
         # 5. Read the dissipator: decay rates of eliminated states, scattering channels, and decay among kept states
-        dissipator_terms = self._read_dissipator(full_dissipator, partition)
+        gammas, lindblad_channels, passthrough_lindblad = self._read_dissipator()
 
         # 6. Denominators D = E_p + w - E_q + i Gamma_q / 2 of the couplings to eliminated states, and the expansion parameter
-        couplings_with_denominators, self._max_perturbation_ratio = self._compute_denominators(
-            hamiltonian_terms, dissipator_terms, partition, validity_threshold)
+        couplings_with_denominators, self._max_perturbation_ratio = self._compute_denominators(couplings_to_Q, energies, gammas)
 
         # 7. Effective Hamiltonian: terms among kept states plus the second-order terms
         (self._effective_hamiltonian, self._light_shifts, self._time_averaged_oscillating_shifts,
          self._kept_oscillating_shifts, self._dropped_fast_terms) = self._build_effective_hamiltonian(
-            full_hamiltonian, partition, hamiltonian_terms, couplings_with_denominators, resolution, validity_threshold,
-            self._time_average_oscillating_shifts, rwa_rate_cutoff)
+            energies, modulated_diagonals, passthrough_couplings, couplings_with_denominators)
 
         # 8. Effective dissipator: scattering through eliminated states plus decay among kept states
         (self._effective_dissipator, self._scattering_operators, self._dropped_counter_rotating_scattering_rate,
-         self._max_secular_ratio) = self._build_effective_dissipator(
-            full_dissipator, partition, dissipator_terms, couplings_with_denominators, resolution, validity_threshold)
+         self._max_secular_ratio) = self._build_effective_dissipator(lindblad_channels, passthrough_lindblad,
+                                                                     couplings_with_denominators)
 
     # ---- Inputs ----
     @property
@@ -213,17 +215,17 @@ class AdiabaticEliminator:
     @property
     def reduced_basis(self) -> StandardBasis:
         """ Product basis without the eliminated levels. """
-        return self._partition.reduced_basis
+        return self._reduced_basis
 
     @property
     def kept_states(self) -> list[EnergyEigenstate]:
         """ States of the original basis that are kept; kept_states[i] corresponds to reduced_basis.states[i]. """
-        return [self._partition.basis.states[i] for i in self._partition.P_in_reduced_order]
+        return [self._basis.states[i] for i in self._P]
 
     @property
     def eliminated_states(self) -> list[EnergyEigenstate]:
         """ States of the original basis that are eliminated. """
-        return [self._partition.basis.states[i] for i in self._partition.Q]
+        return [self._basis.states[i] for i in self._Q]
 
     @property
     def light_shifts(self) -> np.ndarray:
@@ -277,19 +279,18 @@ class AdiabaticEliminator:
     # kept_states), or its index in reduced_basis.
     def _index_of_state(self, state: EnergyEigenstate | int) -> int:
         """ Index in reduced_basis of a reduced-basis state, a kept state of the full basis, or an index. """
-        partition = self._partition
-        n_kept = len(partition.P)
+        n_kept = len(self._P)
         if isinstance(state, (int, np.integer)):
             if not 0 <= state < n_kept:
                 raise IonSimError(f"State index {state} is out of range for the reduced basis of {n_kept} states.")
             return int(state)
-        for index, reduced_state in enumerate(partition.reduced_basis.states):
+        for index, reduced_state in enumerate(self._reduced_basis.states):
             if reduced_state is state:
                 return index
-        for index, full_index in enumerate(partition.P_in_reduced_order):  # kept_states[i] is reduced_basis.states[i]
-            if partition.basis.states[full_index] is state:
+        for index, full_index in enumerate(self._P):  # kept_states[i] is reduced_basis.states[i]
+            if self._basis.states[full_index] is state:
                 return index
-        if any(partition.basis.states[q] is state for q in partition.Q):
+        if any(self._basis.states[q] is state for q in self._Q):
             raise IonSimError(f"State {state.name} is eliminated.")
         raise IonSimError(f"State {getattr(state, 'name', state)} is not a state of the reduced or the full basis.")
 
@@ -333,15 +334,17 @@ class AdiabaticEliminator:
         a, b = self._index_of_state(state_a), self._index_of_state(state_b)
         return float(0.5 * sum(np.abs(matrix[a, a] - matrix[b, b])**2 for matrix, _ in self._scattering_operators))
 
-    # ---- Steps of the elimination, called in order by __init__; each returns its results ----
-    @staticmethod
-    def _partition_basis(hamiltonian: Hamiltonian, levels_to_eliminate: list[EnergyLevel]) -> _Partition:
-        """ Split the basis into kept states P and eliminated states Q, and build the reduced basis. Levels are matched by
-            name in every AtomicStructure DOF; kept states are matched to the reduced basis by their components. """
-        basis = hamiltonian.basis
-        if not levels_to_eliminate:
+    # ---- Steps of the elimination, called in order by __init__ ----
+    # Each step reads the inputs and the basis partition (steps 1-3 of __init__) from the instance, and receives the results
+    # of earlier steps as arguments and returns its own.
+    def _partition_basis(self) -> tuple[list[int], list[int], StandardBasis]:
+        """ Split the basis into kept and eliminated states and build the reduced basis. Levels are matched by name in
+            every AtomicStructure DOF; kept states are matched to the reduced basis by their components. Returns (full-basis
+            indices of the kept states in reduced-basis order, full-basis indices of the eliminated states, reduced basis). """
+        basis = self._basis
+        if not self._levels_to_eliminate:
             raise IonSimError("Specify at least one level to eliminate.")
-        names = {level.name for level in levels_to_eliminate}
+        names = {level.name for level in self._levels_to_eliminate}
         eliminated_levels = [level for dof in basis.degrees_of_freedom if isinstance(dof, AtomicStructure)
                              for level in dof.energy_levels if level.name in names]
         missing = sorted(names - {level.name for level in eliminated_levels})
@@ -350,49 +353,47 @@ class AdiabaticEliminator:
 
         eliminated_ids = {id(level) for level in eliminated_levels}
         Q = [i for i, state in enumerate(basis.states) if any(id(c) in eliminated_ids for c in state.components)]
-        P = [i for i in range(len(basis.states)) if i not in set(Q)]
-        if not P:
+        kept = [i for i in range(len(basis.states)) if i not in set(Q)]
+        if not kept:
             raise IonSimError("Eliminating these levels leaves no states in the reduced basis.")
 
         reduced_basis = basis.build_subspace_basis_from_levels_to_project(eliminated_levels)
-        if len(reduced_basis.states) != len(P):
+        if len(reduced_basis.states) != len(kept):
             raise IonSimError("The reduced basis must be the product basis of the kept levels; eliminating these levels does "
                               "not leave a product basis.")
         lookup = {tuple(id(c) for c in state.components): index for index, state in enumerate(reduced_basis.states)}
-        reduced_index = {}  # full-basis index of a kept state -> its index in the reduced basis
-        for i in P:
+        reduced_index = {}
+        for i in kept:
             key = tuple(id(c) for c in basis.states[i].components)
             if key not in lookup:
                 raise IonSimError(f"Kept state {basis.states[i].name} is not in the reduced basis.")
             reduced_index[i] = lookup[key]
-        P_in_reduced_order = sorted(P, key=lambda i: reduced_index[i])
-        frame = np.asarray(hamiltonian.rotating_frame_energies, dtype=float)
-        return _Partition(basis=basis, P=P, Q=Q, reduced_basis=reduced_basis, reduced_index=reduced_index,
-                          P_in_reduced_order=P_in_reduced_order, frame=frame,
-                          reduced_frame=[float(frame[i]) for i in P_in_reduced_order])
+        return sorted(kept, key=lambda i: reduced_index[i]), Q, reduced_basis
 
-    @staticmethod
-    def _compute_frequency_resolution(hamiltonian: Hamiltonian, dissipator: Dissipator | None, partition: _Partition) -> float:
+    def _compute_frequency_resolution(self) -> float:
         """ Frequency resolution: config.RELATIVE_FREQUENCY_RESOLUTION times the largest frequency of the problem (state and
             frame energies, and the rates of the stored entries of the Hamiltonian and the Lindblad operators). Rates
             closer than it are treated as equal. """
-        scales = [np.max(np.abs([state.energy for state in partition.basis.states])), np.max(np.abs(partition.frame)),
-                  np.max(np.abs(hamiltonian.coo_entries.rates), initial=0.)]
-        if dissipator is not None:
-            scales += [np.max(np.abs(operator.coo_entries.rates), initial=0.) for operator in dissipator.lindblad_operators]
+        scales = [np.max(np.abs([state.energy for state in self._basis.states])), np.max(np.abs(self._frame)),
+                  np.max(np.abs(self._full_hamiltonian.coo_entries.rates), initial=0.)]
+        if self._full_dissipator is not None:
+            scales += [np.max(np.abs(operator.coo_entries.rates), initial=0.) for operator in self._full_dissipator.lindblad_operators]
         return RELATIVE_FREQUENCY_RESOLUTION * max(max(scales), SMALLEST_ENERGY_SCALE)
 
-    @staticmethod
-    def _read_hamiltonian(hamiltonian: Hamiltonian, partition: _Partition) -> _HamiltonianTerms:
-        """ Sort the Hamiltonian's stored entries into energies, terms among kept states (passed through), and the
-            couplings <q|H|p> = v e^{-iwt} from kept states p to eliminated states q. """
-        basis, reduced_index = partition.basis, partition.reduced_index
-        P_set, Q_set = set(partition.P), set(partition.Q)
+    def _read_hamiltonian(self) -> tuple[np.ndarray, dict, list, dict]:
+        """ Sort the Hamiltonian's stored entries. Returns
+                energies: static diagonal (frame-shifted energies plus static shifts) of the full basis,
+                modulated_diagonals: id(f) -> (f, diagonal vector on the reduced basis), modulated shifts of kept states,
+                passthrough_couplings: (a, b, h, frame-shifted rate, f) among kept states, a < b reduced indices (the
+                    Hamiltonian adds h.c.),
+                couplings_to_Q: q -> list of (p, v, w), the couplings <q|H|p> = v e^{-iwt} from kept to eliminated states. """
+        basis, reduced_index = self._basis, self._reduced_index
+        P_set, Q_set = set(self._P), set(self._Q)
         static_diagonal = np.zeros(len(basis.states), dtype=complex)
-        modulated_diagonals = {}    # id(f) -> (f, diagonal vector), modulated energy shifts of kept states
-        passthrough_couplings = []  # (a, b, h, frame-shifted rate, f) with a < b reduced indices (the Hamiltonian adds h.c.)
-        couplings_to_Q = {q: [] for q in partition.Q}  # q -> list of (p, v, w): <q|H|p> = v e^{-iwt}
-        for r, c, h, R, f in _stored_entries(hamiltonian):
+        modulated_diagonals = {}
+        passthrough_couplings = []
+        couplings_to_Q = {q: [] for q in self._Q}
+        for r, c, h, R, f in _stored_entries(self._full_hamiltonian):
             if r == c:
                 if abs(R) > SMALLEST_ENERGY_SCALE:
                     raise IonSimError(f"Diagonal Hamiltonian entry of {basis.states[r].name} oscillates at rate {R}; expected "
@@ -402,7 +403,7 @@ class AdiabaticEliminator:
                 elif r in Q_set:
                     raise NotImplementedError("Modulated energy shifts of eliminated states are not supported (CW only).")
                 else:
-                    modulated_diagonals.setdefault(id(f), (f, np.zeros(len(partition.P), dtype=complex)))[1][reduced_index[r]] += h
+                    modulated_diagonals.setdefault(id(f), (f, np.zeros(len(self._P), dtype=complex)))[1][reduced_index[r]] += h
             elif r in P_set and c in P_set:
                 a, b = reduced_index[r], reduced_index[c]
                 if a < b:   # the entry at (b, a) is its Hermitian conjugate
@@ -415,24 +416,25 @@ class AdiabaticEliminator:
                     raise NotImplementedError("Modulated couplings to eliminated states are not supported (CW drives only).")
                 if r in Q_set:  # <q|H|p> = h e^{-iRt}; the entry <p|H|q> is its Hermitian conjugate
                     couplings_to_Q[r].append((c, h, R))
-        return _HamiltonianTerms(energies=np.real(static_diagonal), modulated_diagonals=modulated_diagonals,
-                                 passthrough_couplings=passthrough_couplings, couplings_to_Q=couplings_to_Q)
+        return np.real(static_diagonal), modulated_diagonals, passthrough_couplings, couplings_to_Q
 
-    @staticmethod
-    def _read_dissipator(dissipator: Dissipator | None, partition: _Partition) -> _DissipatorTerms:
-        """ Decay rates of eliminated states, scattering channels (Q -> P) and pass-through decay (P -> P); all empty without
-            a dissipator. """
-        basis, Q = partition.basis, partition.Q
-        P_set, Q_set = set(partition.P), set(Q)
+    def _read_dissipator(self) -> tuple[np.ndarray, list, list]:
+        """ Sort the dissipator's stored entries. Returns
+                gammas: decay rate of each full-basis state, diag(sum_L L^dagger L),
+                lindblad_channels: per Lindblad operator, list of (g, q, lambda, r) with q eliminated and g kept,
+                passthrough_lindblad: per Lindblad operator, list of (g, e, lambda, r) with g and e kept;
+            all empty without a dissipator. """
+        basis, Q = self._basis, self._Q
+        P_set, Q_set = set(self._P), set(Q)
         gammas = np.zeros(len(basis.states))
-        lindblad_channels = []     # per Lindblad operator: list of (g, q, lambda, r) with q eliminated, g kept
-        passthrough_lindblad = []  # per Lindblad operator: list of (g, e, lambda, r) with g, e kept
+        lindblad_channels, passthrough_lindblad = [], []
+        dissipator = self._full_dissipator
         if dissipator is None:
-            return _DissipatorTerms(gammas=gammas, lindblad_channels=lindblad_channels, passthrough_lindblad=passthrough_lindblad)
+            return gammas, lindblad_channels, passthrough_lindblad
         if dissipator.basis is not basis and (len(dissipator.basis.states) != len(basis.states) or
                                               any(a is not b for a, b in zip(dissipator.basis.states, basis.states))):
             raise IonSimError("The dissipator must be built on the same basis as the Hamiltonian.")
-        if not np.allclose(dissipator.rotating_frame_energies, partition.frame, rtol=0., atol=SMALLEST_ENERGY_SCALE):
+        if not np.allclose(dissipator.rotating_frame_energies, self._frame, rtol=0., atol=SMALLEST_ENERGY_SCALE):
             raise IonSimError("The dissipator and the Hamiltonian must use the same rotating_frame_energies.")
 
         decay_of_Q = np.zeros((len(Q), len(Q)), dtype=complex)  # sum_L L^dagger L on the eliminated block
@@ -466,39 +468,36 @@ class AdiabaticEliminator:
             warnings.warn(f"Adiabatic elimination: sum L^dagger L has off-diagonal elements among eliminated states "
                           f"({off_diagonal / diagonal:.2g} of the largest decay rate), e.g. from an incomplete set of ground "
                           f"levels; only its diagonal is used.", stacklevel=3)
-        return _DissipatorTerms(gammas=gammas, lindblad_channels=lindblad_channels, passthrough_lindblad=passthrough_lindblad)
+        return gammas, lindblad_channels, passthrough_lindblad
 
-    @staticmethod
-    def _compute_denominators(hamiltonian_terms: _HamiltonianTerms, dissipator_terms: _DissipatorTerms, partition: _Partition,
-                              validity_threshold: float) -> tuple[dict, float]:
+    def _compute_denominators(self, couplings_to_Q: dict, energies: np.ndarray, gammas: np.ndarray) -> tuple[dict, float]:
         """ The couplings <q|H|p> = v e^{-iwt} to eliminated states with their complex denominators
             D(p, q) = E_p + w - E_q + i Gamma_q / 2, {q: [(p, v, w, D)]}, and the expansion parameter max |v / D|. Raises for a
             resonant coupling and warns if max |v / D| exceeds validity_threshold. """
-        energies, gammas = hamiltonian_terms.energies, dissipator_terms.gammas
         couplings_with_denominators, max_ratio = {}, 0.
-        for q, terms in hamiltonian_terms.couplings_to_Q.items():
+        for q, terms in couplings_to_Q.items():
             couplings_with_denominators[q] = []
             for p, v, w in terms:
                 D = energies[p] + w - energies[q] + 0.5j * gammas[q]
                 if abs(D) <= SMALLEST_ENERGY_SCALE:
-                    raise IonSimError(f"Coupling {partition.basis.states[p].name} -> {partition.basis.states[q].name} is "
-                                      f"resonant (denominator {D}); the state cannot be adiabatically eliminated.")
+                    raise IonSimError(f"Coupling {self._basis.states[p].name} -> {self._basis.states[q].name} is resonant "
+                                      f"(denominator {D}); the state cannot be adiabatically eliminated.")
                 max_ratio = max(max_ratio, abs(v / D))
                 couplings_with_denominators[q].append((p, v, w, D))
-        if max_ratio > validity_threshold:
+        if max_ratio > self._validity_threshold:
             warnings.warn(f"Adiabatic elimination: max |coupling / detuning| = {max_ratio:.3g} exceeds validity_threshold "
-                          f"{validity_threshold}; second-order results may be inaccurate.", stacklevel=3)
+                          f"{self._validity_threshold}; second-order results may be inaccurate.", stacklevel=3)
         return couplings_with_denominators, float(max_ratio)
 
-    @staticmethod
-    def _build_effective_hamiltonian(hamiltonian: Hamiltonian, partition: _Partition, hamiltonian_terms: _HamiltonianTerms,
-                                     couplings_with_denominators: dict, resolution: float, validity_threshold: float,
-                                     time_average_oscillating_shifts: bool | None, rwa_rate_cutoff: float | None) -> tuple:
+    def _build_effective_hamiltonian(self, energies: np.ndarray, modulated_diagonals: dict, passthrough_couplings: list,
+                                     couplings_with_denominators: dict) -> tuple:
         """ Pass-through terms among kept states plus the second-order terms through eliminated states. Returns
             (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept oscillating shifts, dropped fast
             terms). """
-        reduced_basis, reduced_states, reduced_frame = partition.reduced_basis, partition.reduced_basis.states, partition.reduced_frame
-        reduced_index, n_kept = partition.reduced_index, len(partition.P)
+        reduced_basis, reduced_states, reduced_frame = self._reduced_basis, self._reduced_basis.states, self._reduced_frame
+        reduced_index, n_kept, resolution = self._reduced_index, len(self._P), self._frequency_resolution
+        validity_threshold, rwa_rate_cutoff = self._validity_threshold, self._rwa_rate_cutoff
+        time_average_oscillating_shifts = self._time_average_oscillating_shifts
         output_operators = []
 
         # Second-order terms, (p, p') with p <= p' in reduced order -> list of (amplitude, rate).
@@ -514,7 +513,7 @@ class AdiabaticEliminator:
 
         # Sort them, summed over equal rates, into light shifts, oscillating shifts, couplings and dropped fast terms.
         light_shifts = np.zeros(n_kept)
-        couplings = list(hamiltonian_terms.passthrough_couplings)  # (a, b, strength, frame-shifted rate, modulation), a < b
+        couplings = list(passthrough_couplings)  # (a, b, strength, frame-shifted rate, modulation), a < b
         time_averaged_oscillating_shifts, kept_oscillating_shifts, dropped_fast_terms = [], [], []
         for (a, b), terms in raw_terms.items():
             for group in _group(terms, lambda term: term[1], resolution):
@@ -552,12 +551,12 @@ class AdiabaticEliminator:
 
         # Energy shifts of kept states: the static shifts of the input (the reduced Hamiltonian adds its own H0) plus the
         # light shifts, and the modulated shifts of the input.
-        H0_diagonal = np.real(np.asarray(hamiltonian.H0_H0Shifts_Hints_and_rates[0].diagonal()).ravel())
-        static_shifts = (hamiltonian_terms.energies - H0_diagonal)[partition.P_in_reduced_order]
+        H0_diagonal = np.real(np.asarray(self._full_hamiltonian.H0_H0Shifts_Hints_and_rates[0].diagonal()).ravel())
+        static_shifts = (energies - H0_diagonal)[self._P]
         static_shifts[np.abs(static_shifts) <= SMALLEST_ENERGY_SCALE] = 0.
         if np.any(np.abs(static_shifts + light_shifts) > SMALLEST_ENERGY_SCALE):
             output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, static_shifts + light_shifts))
-        for f, diagonal in hamiltonian_terms.modulated_diagonals.values():
+        for f, diagonal in modulated_diagonals.values():
             if np.any(np.abs(diagonal) > SMALLEST_ENERGY_SCALE):
                 output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, np.real(diagonal), modulation_function=f))
 
@@ -576,23 +575,23 @@ class AdiabaticEliminator:
             if elements:
                 output_operators.append(CouplingOperator(reduced_basis, elements, group[0][4]))
 
-        effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame, hamiltonian.sparse)
+        effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame, self._full_hamiltonian.sparse)
         return (effective_hamiltonian, light_shifts, time_averaged_oscillating_shifts, kept_oscillating_shifts,
                 dropped_fast_terms)
 
-    @staticmethod
-    def _build_effective_dissipator(dissipator: Dissipator | None, partition: _Partition, dissipator_terms: _DissipatorTerms,
-                                    couplings_with_denominators: dict, resolution: float, validity_threshold: float) -> tuple:
+    def _build_effective_dissipator(self, lindblad_channels: list, passthrough_lindblad: list,
+                                    couplings_with_denominators: dict) -> tuple:
         """ Effective Lindblad operators. The elements of each input Lindblad operator, scattering through eliminated states
             and pass-through decay among kept states, are grouped by the (frame-independent) frequency of the emitted photon:
             one operator per group, each element with its own time dependence, and the secular approximation between groups.
             Returns (effective Dissipator or None, scattering operators, dropped counter-rotating scattering rate, max secular
             ratio). """
-        if dissipator is None:
+        if self._full_dissipator is None:
             return None, [], 0., 0.
-        reduced_basis, reduced_index, reduced_frame = partition.reduced_basis, partition.reduced_index, partition.reduced_frame
-        frame, n_kept = partition.frame, len(partition.P)
-        state_energies = np.array([state.energy for state in partition.basis.states])
+        reduced_basis, reduced_index, reduced_frame = self._reduced_basis, self._reduced_index, self._reduced_frame
+        frame, n_kept = self._frame, len(self._P)
+        resolution, validity_threshold = self._frequency_resolution, self._validity_threshold
+        state_energies = np.array([state.energy for state in self._basis.states])
 
         def photon_frequency(g: int, p: int, rate: float) -> float:
             """ Frequency of the photon emitted with the element |g><p| e^{-i rate t} (rate in the frame); independent of the
@@ -601,7 +600,7 @@ class AdiabaticEliminator:
 
         dropped_rate, max_secular_ratio = 0., 0.
         scattering_operators, lindblad_operators = [], []
-        for channel, passthrough in zip(dissipator_terms.lindblad_channels, dissipator_terms.passthrough_lindblad):
+        for channel, passthrough in zip(lindblad_channels, passthrough_lindblad):
             scattering = []  # (g, p) reduced indices, amplitude, photon frequency, total rate in the frame
             for g, q, lam, r in channel:
                 for p, v, w, D in couplings_with_denominators.get(q, []):
@@ -637,39 +636,9 @@ class AdiabaticEliminator:
             warnings.warn(f"Adiabatic elimination: scattering operators at different photon frequencies are kept separate "
                           f"(secular approximation) although ||L_i|| ||L_j|| / |nu_i - nu_j| = {max_secular_ratio:.3g} "
                           f"exceeds validity_threshold {validity_threshold}.", stacklevel=3)
-        effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame, dissipator.sparse)
+        effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame, self._full_dissipator.sparse)
                                 if lindblad_operators else None)
         return effective_dissipator, scattering_operators, float(dropped_rate), float(max_secular_ratio)
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Intermediate results passed between the steps of AdiabaticEliminator.__init__
-# ---------------------------------------------------------------------------------------------------------------
-class _Partition(NamedTuple):
-    """ Kept states P and eliminated states Q of the full basis, and the reduced basis of the kept states. """
-    basis: StandardBasis
-    P: list[int]                    # full-basis indices of the kept states
-    Q: list[int]                    # full-basis indices of the eliminated states
-    reduced_basis: StandardBasis
-    reduced_index: dict[int, int]   # full-basis index of a kept state -> its index in reduced_basis
-    P_in_reduced_order: list[int]   # P ordered as reduced_basis.states
-    frame: np.ndarray               # rotating-frame energies of the full basis
-    reduced_frame: list[float]      # rotating-frame energies of reduced_basis
-
-
-class _HamiltonianTerms(NamedTuple):
-    """ The full Hamiltonian sorted by the partition (see AdiabaticEliminator._read_hamiltonian). """
-    energies: np.ndarray            # static diagonal (frame-shifted energies plus static shifts), full basis
-    modulated_diagonals: dict       # id(f) -> (f, diagonal vector on reduced_basis), modulated shifts of kept states
-    passthrough_couplings: list     # (a, b, h, frame-shifted rate, f), a < b reduced indices, among kept states
-    couplings_to_Q: dict            # q -> list of (p, v, w): <q|H|p> = v e^{-iwt}
-
-
-class _DissipatorTerms(NamedTuple):
-    """ The full dissipator sorted by the partition (see AdiabaticEliminator._read_dissipator). """
-    gammas: np.ndarray              # decay rate of each full-basis state, diag(sum_L L^dagger L)
-    lindblad_channels: list         # per Lindblad operator: list of (g, q, lambda, r), q eliminated, g kept
-    passthrough_lindblad: list      # per Lindblad operator: list of (g, e, lambda, r), g and e kept
 
 
 # ---------------------------------------------------------------------------------------------------------------
