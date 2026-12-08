@@ -9,48 +9,43 @@
 
 """ Methods for adiabatic elimination, which may produce an effective Hamiltonian or Lindbladian from a higher-dimensional Hamiltonian / Lindbladian.
 
-    Adiabatic elimination of far-detuned levels (e.g. the P manifolds of a Raman transition) at second order in the
-    couplings to them, for continuous-wave drives. The kept states P and eliminated states Q are split by levels; the
-    reduced basis is the product basis without those levels.
+    Adiabatic elimination of far-detuned levels at second order in the couplings to them for continuous-wave drives. 
+    The kept states P and eliminated states Q are split by levels; the reduced basis is the product basis without those levels.
 
     Input. The Hamiltonian and the Lindblad operators are read from their stored entries (MultiOperator.coo_entries and
     MultiOperator.terms), i.e. exactly as get_matrix() evaluates them:
         H(t) = sum_entries h f(t) exp(-i R t) |r><c|,
-    with R the frame-shifted rate and f the modulation of each entry's term, so no convention for the frame or the laser
-    rates is assumed. Hamiltonian.terms holds every coupling together with its adjoint, so each P-Q term is read directly
-    in the direction
-        <q| H |p> = v exp(-i w t)
-    from the entries with row q and column p (the entries <p|H|q> are their Hermitian conjugates). The static diagonal
-    E (H0 plus static energy shifts) gives the energies. Spontaneous emission enters through Lindblad operators with
-    entries <g| L |q> = lambda exp(-i r t), and Gamma_q = (sum_L L^dagger L)_qq.
+    with R the frame-shifted rate and f the modulation of each entry's term.  
 
-    Effective operators (effective-operator formalism of Reiter and Sorensen, PRA 85, 032111 (2012), generalized to one
-    resolvent per drive frequency). With the complex denominators
-        D_k(p, q) = E_p + w_k - E_q + i Gamma_q / 2
-    for the term k from p to q:
+    Effective operators (formalism of Reiter and Sorensen, PRA 85, 032111 (2012), generalized to one resolvent per drive frequency). 
+        With the complex denominators:
+
+        D_k(p, q) = E_p - E_q + w_k + i Gamma_q / 2
+            for the term k from p to q:
         H_eff(p, p') = H_PP(p, p') + 1/2 sum_q sum_{k, l} conj(v_l) v_k [1/D_k(p', q) + 1/conj(D_l(p, q))] exp(-i (w_k - w_l) t)
         L_eff(g, p)  = L_PP(g, p) + sum_q sum_k lambda_{g q} v_k / D_k(p, q) exp(-i (r_{gq} + w_k) t)
+
     where l runs over terms from p, k over terms from p'. For Gamma = 0, H_eff is second-order Schrieffer-Wolff theory for
-    each drive frequency; it gives the two-photon couplings and the light shifts (e.g. Omega_1 conj(Omega_2) / (4 Delta)
+    each drive frequency; It gives the two-photon couplings and the light shifts (e.g. Omega_1 conj(Omega_2) / (4 Delta)
     for a Lambda system with couplings Omega/2). L_eff describes Raman (p -> g != p) and Rayleigh (g = p) scattering.
 
     Effective terms are grouped by their total rate. A Lindblad operator's elements with the same total rate emit
     photons of the same frequency and are added coherently (one effective operator per group); groups at different rates
     are distinguishable and kept as separate operators. Rate differences below rate_tolerance are treated as equal.
 
-    Counter-rotating drive terms (Laser builders with include_counter_rotating=True) are ordinary drive terms here: they
+    Counter-rotating drive terms (Lasers with include_counter_rotating=True) are ordinary drive terms here: they
     add their second-order contributions to light shifts and two-photon couplings (Bloch-Siegert-type corrections, e.g.
     -|Omega~|^2 / (4 (omega + omega_0)) per path). Scattering stays at the rotating-wave level: a path excited by a
     counter-rotating term would emit a photon of negative frequency in the Lindblad emission model, so it is dropped (and
-    its rate reported). The counter-rotating Kramers-Heisenberg scattering amplitude, a relative correction of order
-    Delta / (omega + omega_0) per path, is therefore not included.
+    its rate reported). 
 
     Decay among kept states (e.g. of a kept excited level) is passed through, split into operators of equal total rate
     (the secular approximation between distinguishable photon frequencies).
 
     Validity (checked and reported): |v / D| << 1 for every term, CW drives (no modulation functions on P-Q couplings),
-    no couplings among eliminated states, and decay from eliminated states only to kept states. The eliminated block
-    uses the diagonal of sum_L L^dagger L as its decay rates.
+    no couplings among eliminated states, and decay from eliminated states only to kept states. 
+
+    The eliminated block uses the diagonal of sum_L L^dagger L as its decay rates.
 """
 
 from __future__ import annotations
@@ -150,27 +145,27 @@ def adiabatically_eliminate(hamiltonian: Hamiltonian, levels_to_eliminate: list[
                             rwa_rate_cutoff: float | None = None) -> AdiabaticEliminationResult:
     """ Adiabatically eliminate levels from a Hamiltonian (and optionally a spontaneous-emission Dissipator).
 
-        Args:
-            hamiltonian: Hamiltonian on a StandardBasis, e.g. built from Laser coupling operators.
-            levels_to_eliminate: atomic levels to eliminate, matched by name in every AtomicStructure DOF of the basis
-                (as the Laser coupling builders do), so levels of one atom also select the same levels of identical atoms.
-                Every basis state containing one of them is eliminated.
-            dissipator: optional Dissipator on the same basis and in the same frame, e.g.
-                DissipatorSpontaneousEmission.from_atomic_structure_data(..., coherent_channels=True). Use coherent
-                channels: the secular (one operator per path) form drops the interference between scattering paths.
-            validity_threshold: warn if max |v / D| exceeds this value.
-            rate_tolerance: rates (rad/s) closer than max(rate_tolerance, 1e-12 |rate|) are treated as equal when grouping.
-            oscillating_shifts: 'drop' (default) diagonal terms a e^{-iwt} + c.c. at nonzero beat rates w (a rotating-wave
+            - hamiltonian: Hamiltonian on a StandardBasis
+
+            - levels_to_eliminate: list of (atomic) levels to eliminate, matched by name in every AtomicStructure DOF of the basis
+                    so levels of one atom also select the same levels of identical atoms. Every basis state containing one of them is eliminated.
+
+            - dissipator: optional Dissipator 
+
+            - validity_threshold: warn if max |v / D| exceeds this value.
+
+            - rate_tolerance: rates (rad/s) closer than max(rate_tolerance, 1e-12 |rate|) are treated as equal when grouping.
+
+            - oscillating_shifts: 'drop' (default) diagonal terms a e^{-iwt} + c.c. at nonzero beat rates w (a rotating-wave
                 approximation, error of order |a|^2 / w); 'keep' them as modulated energy shifts.
-            rwa_rate_cutoff: if given (rad/s), also drop effective Hamiltonian terms whose rate in the Hamiltonian's frame
+
+            The effective model may contain fast terms (e.g. cross terms of Raman beams near twice the qubit frequency); see rwa_rate_cutoff.
+
+            - rwa_rate_cutoff: if given (rad/s), also drop effective Hamiltonian terms whose rate in the Hamiltonian's frame
                 exceeds it, e.g. cross terms of two Raman beams at twice the qubit frequency, which make the effective
                 model stiff. Dropped terms are reported in dropped_fast_terms.
 
-        Returns:
-            AdiabaticEliminationResult. To simulate the reduced model, e.g.
-                Lindbladian(result.hamiltonian, result.dissipator).evolve_supervector(...)
-            The effective model can contain fast terms (e.g. cross terms of Raman beams near twice the qubit frequency);
-            see rwa_rate_cutoff.
+        Returns an AdiabaticEliminationResult. 
     """
     if oscillating_shifts not in OSCILLATING_SHIFT_OPTIONS:
         raise IonSimError(f"oscillating_shifts must be one of {OSCILLATING_SHIFT_OPTIONS}, got {oscillating_shifts!r}.")
@@ -316,6 +311,7 @@ def adiabatically_eliminate(hamiltonian: Hamiltonian, levels_to_eliminate: list[
                     vector[a] = 2. * abs(amplitude)
                     output_operators.append(EnergyShiftOperator.from_vector(
                         reduced_basis, vector, modulation_function=_cosine(rate, np.angle(amplitude))))
+
     if np.any(np.abs(light_shifts) > SMALLEST_ENERGY_SCALE):
         output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, light_shifts))
 
