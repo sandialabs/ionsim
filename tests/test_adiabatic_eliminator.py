@@ -28,8 +28,6 @@ TPI = 2. * np.pi
 X, Y, Z = np.eye(3)
 
 
-# Tight tolerances for comparing full and effective dynamics (Lindbladian.evolve_supervector).
-
 
 def evolve(lindbladian, rho0, times):
     """ Density matrices at the given times, from the vectorized master equation. """
@@ -48,36 +46,38 @@ class TestLambdaSystem(unittest.TestCase):
         self.g0, self.g1, self.e = self.atom.energy_levels
         self.basis = StandardBasis([self.atom])
         self.E = [state.energy for state in self.basis.states]
+        self.frame = [-energy for energy in self.E]
         self.Delta, self.delta = TPI * 1e9, TPI * 2e6            # single-photon detuning (blue), two-photon detuning
         self.Omega1, self.Omega2 = TPI * 20e6, TPI * 30e6 * np.exp(0.7j)  # Rabi frequencies; couplings are Omega/2
         # Laser frequencies: |g0> -> |e> at Delta, |g1> -> |e> at Delta + delta
         self.omega1 = self.E[2] - self.E[0] + self.Delta
         self.omega2 = self.E[2] - self.E[1] + self.Delta + self.delta
 
-    def coupling_operator(self, ground_index, rabi, frequency):
-        """ (Omega/2) e^{-i w t} |e><g| + h.c., in IonSim's convention (stored |g><e| element with rate -w). """
+    def coupling_operator(self, lower, rabi, frequency, upper=2):
+        """ (Omega/2) e^{-i w t} |upper><lower| + h.c.: the stored element h e^{-i R t} |upper><lower| with R = w (the
+            Hamiltonian adds the Hermitian conjugate), for any order of the two states in the basis. """
         matrix = np.zeros((3, 3), dtype=complex)
-        matrix[2, ground_index] = rabi / 2.
-        matrix[ground_index, 2] = np.conj(rabi) / 2.
-        return CouplingOperator.from_matrix(self.basis, matrix, -frequency)
+        matrix[upper, lower] = rabi / 2.
+        return CouplingOperator.from_matrix(self.basis, matrix, frequency)
 
     def hamiltonian(self, frame):
-        return Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1), self.coupling_operator(1, self.Omega2, self.omega2)], frame)
+        return Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1),
+                                        self.coupling_operator(1, self.Omega2, self.omega2)], frame)
 
     def dissipator(self, frame):
         return DissipatorSpontaneousEmission.from_atomic_structure_data(self.basis, [self.g0, self.g1], [self.e], frame,
                                                                         coherent_channels=True)
 
-    def two_tone_hamiltonian(self, beat, frame):
+    def two_tone_hamiltonian(self, beat):
         """ Two lasers on |g0> -> |e>, at omega1 and omega1 + beat. """
         return Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1),
-                                        self.coupling_operator(0, self.Omega1, self.omega1 + beat)], frame)
+                                        self.coupling_operator(0, self.Omega1, self.omega1 + beat)], self.frame)
 
-    def test_effective_couplings_and_light_shifts(self):
+    def test_effective_hamiltonian(self):
         """ Light shifts |Omega|^2/(4 Delta) (positive for blue detuning) and the two-photon coupling
-            conj(Omega_1) Omega_2 / 8 (1/Delta_1 + 1/Delta_2) oscillating at the two-photon detuning. """
-        frame = [-energy for energy in self.E]
-        effective_model = self.hamiltonian(frame).adiabatically_eliminate([self.e])
+            conj(Omega_1) Omega_2 / 8 (1/Delta_1 + 1/Delta_2) oscillating at the two-photon detuning; the same physical
+            operator in the lab frame; and terms among kept states passed through unchanged. """
+        effective_model = self.hamiltonian(self.frame).adiabatically_eliminate([self.e])
         self.assertEqual([s.name for s in effective_model.reduced_basis.states], ['S1/2,0,0', 'S1/2,1,0'])
         Delta1, Delta2 = self.Delta, self.Delta + self.delta
         np.testing.assert_allclose(effective_model.light_shifts, [abs(self.Omega1)**2 / (4 * Delta1), abs(self.Omega2)**2 / (4 * Delta2)], rtol=1e-10)
@@ -87,54 +87,62 @@ class TestLambdaSystem(unittest.TestCase):
             # <g0|H|g1> = <g0|H|e><e|H|g1> / Delta oscillates at the two-photon detuning (the rates are differences of
             # optical frequencies, so the phase is accurate to ~1e-7 at these times)
             np.testing.assert_allclose(H[0, 1], expected * np.exp(-1j * self.delta * t), rtol=1e-6)
-            full = np.asarray(self.hamiltonian(frame).get_matrix(t))
+            full = np.asarray(self.hamiltonian(self.frame).get_matrix(t))
             np.testing.assert_allclose(H[0, 1], full[0, 2] * full[2, 1] / 2. * (1. / Delta1 + 1. / Delta2), rtol=1e-6)
             np.testing.assert_allclose(H, H.conj().T, atol=1e-6)
-        self.assertAlmostEqual(effective_model.max_perturbation_ratio, abs(self.Omega2) / 2. / Delta2, places=12)
+        # (relative 1e-9: the detunings are differences of ~5e15 rad/s optical frequencies, accurate to ~1 rad/s)
+        self.assertAlmostEqual(effective_model.max_perturbation_ratio / (abs(self.Omega2) / 2. / Delta2), 1., delta=1e-9)
         self.assertEqual(effective_model.effective_dissipator, None)
 
-    def test_frame_independence(self):
-        """ The effective Hamiltonian is the same physical operator in any frame: compare after transforming frames. """
+        # Frame independence: the rotating frame f = -E is the lab frame transformed by U = exp(i diag(E) t).
         lab = AdiabaticEliminator(self.hamiltonian([0.] * 3), [self.e])
-        rotating_wave_effective_model = AdiabaticEliminator(self.hamiltonian([-energy for energy in self.E]), [self.e])
-        np.testing.assert_allclose(lab.light_shifts, rotating_wave_effective_model.light_shifts, rtol=1e-9)
+        np.testing.assert_allclose(lab.light_shifts, effective_model.light_shifts, rtol=1e-9)
         t = 2.7e-7
-        H_lab = np.asarray(lab.effective_hamiltonian.get_matrix(t))
-        H_rot = np.asarray(rotating_wave_effective_model.effective_hamiltonian.get_matrix(t))
-        # The rotating frame f = -E is the lab frame transformed by U = exp(i diag(E) t): off-diagonals map as U H U^dagger.
         U = np.diag(np.exp(1j * np.array(self.E[:2]) * t))
-        np.testing.assert_allclose((U @ H_lab @ U.conj().T)[0, 1], H_rot[0, 1], rtol=1e-6)
+        H_lab = U @ np.asarray(lab.effective_hamiltonian.get_matrix(t)) @ U.conj().T
+        np.testing.assert_allclose(H_lab[0, 1], np.asarray(effective_model.effective_hamiltonian.get_matrix(t))[0, 1], rtol=1e-6)
 
-    def test_oscillating_shifts_time_averaged_or_kept(self):
-        """ Two lasers on the same |g> -> |e> transition give a diagonal beat term a e^{-iwt} + c.c.: replaced by its time
-            average (True) or kept as a modulated energy shift (False). """
-        frame = [-energy for energy in self.E]
-        beat = TPI * 5e6
-        H = self.two_tone_hamiltonian(beat, frame)
-        averaged = AdiabaticEliminator(H, [self.e], time_average_oscillating_shifts=True)
-        self.assertEqual(len(averaged.time_averaged_oscillating_shifts), 1)
+        # Terms among kept states are passed through unchanged: static and modulated energy shifts, and couplings
+        # (modulated, stored in either direction). With a negligible drive to |e>, H_eff is the kept block of H.
+        shift = lambda t: np.cos(TPI * 3e5 * t)
+        drive = lambda t: np.exp(1j * TPI * 1e5 * t)
+        g0_g1 = np.zeros((3, 3), dtype=complex); g0_g1[0, 1] = TPI * 1e5 * np.exp(0.3j)   # stored as |g0><g1|
+        g1_g0 = np.zeros((3, 3), dtype=complex); g1_g0[1, 0] = TPI * 2e5                   # stored as |g1><g0|
+        H = Hamiltonian(self.basis, [self.coupling_operator(0, TPI * 1., self.omega1),     # negligible P-Q drive
+                                     EnergyShiftOperator.from_vector(self.basis, [TPI * 1e4, -TPI * 2e4, TPI * 5e3]),
+                                     EnergyShiftOperator.from_vector(self.basis, [TPI * 3e4, 0., 0.], modulation_function=shift),
+                                     CouplingOperator.from_matrix(self.basis, g0_g1, TPI * 7e5, modulation_function=drive),
+                                     CouplingOperator.from_matrix(self.basis, g1_g0, -TPI * 4e5)], self.frame)
+        passthrough = AdiabaticEliminator(H, [self.e])
+        self.assertLess(passthrough.max_perturbation_ratio, 1e-8)
+        for t in (0., 1.7e-7, 3.9e-6):
+            np.testing.assert_allclose(np.asarray(passthrough.effective_hamiltonian.get_matrix(t)), np.asarray(H.get_matrix(t))[:2, :2],
+                                       rtol=0., atol=1e-6)
+
+    def test_oscillating_shifts(self):
+        """ Two lasers on |g0> -> |e> give a diagonal beat term a e^{-iwt} + c.c. with |a| ~ |Omega1|^2 / (4 Delta)
+            = 2 pi 100 kHz. By default it is time-averaged only if its phase excursion 2|a| / w is below validity_threshold;
+            False keeps it as a modulated energy shift; forcing the average of a large one warns. """
+        beat = TPI * 5e6                                                        # epsilon ~ 0.04
+        H_fast = self.two_tone_hamiltonian(beat)
+        averaged = AdiabaticEliminator(H_fast, [self.e])
         self.assertEqual(averaged.kept_oscillating_shifts, [])
+        self.assertEqual(len(averaged.time_averaged_oscillating_shifts), 1)
         state, amplitude, rate, epsilon = averaged.time_averaged_oscillating_shifts[0]
         self.assertAlmostEqual(rate / beat, 1., places=6)  # rates are differences of optical frequencies
         self.assertAlmostEqual(epsilon, 2. * abs(amplitude) / rate, places=12)
-        kept = AdiabaticEliminator(H, [self.e], time_average_oscillating_shifts=False)
+        self.assertLess(epsilon, 0.1)
+        # and it is the beat between the two drives, |O1|^2/(4 Delta) e^{-i beat t} + c.c. (for beat << Delta)
+        self.assertAlmostEqual(abs(amplitude) / (abs(self.Omega1)**2 / (4. * self.Delta)), 1., delta=2. * beat / self.Delta)
+        kept = AdiabaticEliminator(H_fast, [self.e], time_average_oscillating_shifts=False)
         self.assertEqual(kept.time_averaged_oscillating_shifts, [])
         self.assertEqual(len(kept.kept_oscillating_shifts), 1)
         for t in (0., 3.3e-8, 1.1e-7):
             diag_averaged = np.real(np.asarray(averaged.effective_hamiltonian.get_matrix(t))[0, 0])
             diag_kept = np.real(np.asarray(kept.effective_hamiltonian.get_matrix(t))[0, 0])
             self.assertAlmostEqual((diag_kept - diag_averaged) / abs(amplitude), 2. * np.cos(rate * t - np.angle(amplitude)), places=6)
-            # and it is the beat between the two drives, |O1|^2/(4 Delta) e^{-i beat t} + c.c. (for beat << Delta)
-            self.assertAlmostEqual(abs(amplitude) / (abs(self.Omega1)**2 / (4. * self.Delta)), 1., delta=2. * beat / self.Delta)
 
-    def test_oscillating_shifts_automatic(self):
-        """ By default a beat term is time-averaged only if its phase excursion 2|a| / w is below validity_threshold; forcing
-            the average of a larger one warns. Here |a| ~ |Omega1|^2 / (4 Delta) = 2 pi 100 kHz. """
-        frame = [-energy for energy in self.E]
-        fast = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 5e6, frame), [self.e])  # epsilon ~ 0.04
-        self.assertEqual(len(fast.time_averaged_oscillating_shifts), 1)
-        self.assertLess(fast.time_averaged_oscillating_shifts[0][3], 0.1)
-        H_slow = self.two_tone_hamiltonian(TPI * 1e6, frame)                                    # epsilon ~ 0.2
+        H_slow = self.two_tone_hamiltonian(TPI * 1e6)                           # epsilon ~ 0.2
         slow = AdiabaticEliminator(H_slow, [self.e])
         self.assertEqual(slow.time_averaged_oscillating_shifts, [])
         self.assertEqual(len(slow.kept_oscillating_shifts), 1)
@@ -146,53 +154,12 @@ class TestLambdaSystem(unittest.TestCase):
         with self.assertRaises(IonSimError):
             AdiabaticEliminator(H_slow, [self.e], time_average_oscillating_shifts='drop')
 
-    def test_dissipator_frame_independence(self):
-        """ Scattering amplitudes are grouped by photon frequency, which does not depend on the frame. On two-photon
-            resonance, Rayleigh scattering of beam 1 on |g0> and Raman scattering of beam 2 from |g1> to |g0> emit at the
-            same frequency and add coherently; the effective dissipator is the same in the lab and the rotating frame. """
-        omega2 = self.E[2] - self.E[1] + self.Delta  # two-photon resonance
-        def model(frame):
-            H = Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1),
-                                         self.coupling_operator(1, self.Omega2, omega2)], frame)
-            return AdiabaticEliminator(H, [self.e], self.dissipator(frame))
-        E = np.array(self.E)
-        lab, rotating = model([0.] * 3), model(list(-E))
-        rho = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=complex)
-        def dissipator_action(effective_model, rho, t):
-            result = np.zeros((2, 2), dtype=complex)
-            for operator in effective_model.effective_dissipator.lindblad_operators:
-                L = np.asarray(operator.get_matrix(t))
-                result += L @ rho @ L.conj().T - 0.5 * (L.conj().T @ L @ rho + rho @ L.conj().T @ L)
-            return result
-        for t in (0., 3.7e-11, 1.3e-9):
-            U = np.diag(np.exp(-1j * E[:2] * t))  # lab-frame states of the kept clock states
-            lab_in_rotating_frame = U.conj().T @ dissipator_action(lab, U @ rho @ U.conj().T, t) @ U
-            expected = dissipator_action(rotating, rho, t)
-            np.testing.assert_allclose(lab_in_rotating_frame, expected, rtol=0., atol=1e-8 * np.abs(expected).max())
-        for effective_model in (lab, rotating):
-            same_photon = [operator for operator in effective_model.effective_dissipator.lindblad_operators
-                           if abs(np.asarray(operator.get_matrix(0.))[0, 0]) > 0. and abs(np.asarray(operator.get_matrix(0.))[0, 1]) > 0.]
-            self.assertEqual(len(same_photon), 1)  # <g0|L|g0> (beam 1) and <g0|L|g1> (beam 2) in one operator
-        self.assertLess(rotating.max_secular_ratio, 1e-3)
-
-    def test_secular_ratio(self):
-        """ Rayleigh scattering of two tones on one transition emits photons at frequencies differing by the beat; keeping
-            them as separate operators is valid only if the beat exceeds the scattering amplitudes. """
-        frame = [-energy for energy in self.E]
-        D = self.dissipator(frame)
-        resolved = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 5e6, frame), [self.e], D)
-        self.assertLess(resolved.max_secular_ratio, 1e-3)
-        with self.assertWarnsRegex(UserWarning, 'secular approximation'):
-            unresolved = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 1e3, frame), [self.e], D)
-        self.assertGreater(unresolved.max_secular_ratio, 0.1)
-
-    def test_cross_couplings_and_rwa_cutoff(self):
+    def test_rwa_cutoff(self):
         """ With each laser also driving the other leg, the effective Hamiltonian gains cross terms at about twice the
             ground splitting; rwa_rate_cutoff drops (and reports) them, leaving the resonant Raman coupling. """
-        frame = [-energy for energy in self.E]
         operators = [self.coupling_operator(0, self.Omega1, self.omega1), self.coupling_operator(1, self.Omega2, self.omega2),
                      self.coupling_operator(1, self.Omega1, self.omega1), self.coupling_operator(0, self.Omega2, self.omega2)]
-        H = Hamiltonian(self.basis, operators, frame)
+        H = Hamiltonian(self.basis, operators, self.frame)
         full = AdiabaticEliminator(H, [self.e])
         cut = AdiabaticEliminator(H, [self.e], rwa_rate_cutoff=TPI * 1e9)
         self.assertEqual(full.dropped_fast_terms, [])
@@ -210,38 +177,51 @@ class TestLambdaSystem(unittest.TestCase):
         expected_shift_0 = abs(self.Omega1)**2 / (4 * self.Delta) + abs(self.Omega2)**2 / (4 * (self.Delta + self.delta - splitting))
         self.assertAlmostEqual(cut.light_shifts[0] / expected_shift_0, 1., places=6)
 
-    def test_differential_light_shift(self):
-        """ Differential light shift of the clock states, Re |Omega2|^2 / (4 (Delta + delta + i Gamma/2))
-            - Re |Omega1|^2 / (4 (Delta + i Gamma/2)); kept states are accepted as reduced-basis states, full-basis states
-            or indices. """
-        H = self.hamiltonian([-energy for energy in self.E])
-        D = self.dissipator([-energy for energy in self.E])
-        effective_model = AdiabaticEliminator(H, [self.e], D)
-        # Decay rate of |e> in the dissipator: the partial rate into the basis states, sum_L |<g|L|e>|^2 (not 1 / lifetime).
-        Gamma = sum(np.sum(np.abs(np.asarray(L.get_matrix(0.))[:, 2])**2) for L in D.lindblad_operators)
-        shift = lambda rabi, detuning: np.real(abs(rabi)**2 / (4. * (detuning + 0.5j * Gamma)))
-        expected = shift(self.Omega2, self.Delta + self.delta) - shift(self.Omega1, self.Delta)
-        reduced_g0, reduced_g1 = effective_model.reduced_basis.states
-        full_g0, full_g1 = effective_model.kept_states
-        self.assertIsNot(full_g1, reduced_g1)
-        for g1, g0 in ((reduced_g1, reduced_g0), (full_g1, full_g0), (1, 0), (full_g1, 0)):
-            self.assertAlmostEqual(effective_model.differential_light_shift_between_states(g1, g0) / expected, 1., places=9)
-        self.assertEqual(effective_model.differential_light_shift_between_states(full_g0, full_g1),
-                         -effective_model.differential_light_shift_between_states(full_g1, full_g0))
-        for method in ('light_shift_of_state', 'scattering_rate_of_state', 'rayleigh_scattering_rate_of_state', 'raman_scattering_rate_of_state'):
-            self.assertEqual(getattr(effective_model, method)(full_g1), getattr(effective_model, method)(reduced_g1))
-        self.assertEqual(effective_model.elastic_dephasing_rate_between_states(full_g0, full_g1), effective_model.elastic_dephasing_rate_between_states(0, 1))
-        with self.assertRaisesRegex(IonSimError, 'is eliminated'):
-            effective_model.light_shift_of_state(effective_model.eliminated_states[0])
-        with self.assertRaisesRegex(IonSimError, 'out of range'):
-            effective_model.light_shift_of_state(2)
+    def test_effective_dissipator(self):
+        """ Scattering amplitudes are grouped by photon frequency, which does not depend on the frame. On two-photon
+            resonance, Rayleigh scattering of beam 1 on |g0> and Raman scattering of beam 2 from |g1> to |g0> emit at the
+            same frequency and add coherently; the effective dissipator is the same in the lab and the rotating frame.
+            Photons of two tones on one transition differ by the beat: keeping them as separate operators (the secular
+            approximation) is valid only if the beat exceeds the scattering amplitudes. """
+        omega2 = self.E[2] - self.E[1] + self.Delta  # two-photon resonance
+        def model(frame):
+            H = Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1),
+                                         self.coupling_operator(1, self.Omega2, omega2)], frame)
+            return AdiabaticEliminator(H, [self.e], self.dissipator(frame))
+        E = np.array(self.E)
+        lab, rotating = model([0.] * 3), model(self.frame)
+        rho = np.array([[0.5, 0.5], [0.5, 0.5]], dtype=complex)
+        def dissipator_action(effective_model, rho, t):
+            result = np.zeros((2, 2), dtype=complex)
+            for operator in effective_model.effective_dissipator.lindblad_operators:
+                L = np.asarray(operator.get_matrix(t))
+                result += L @ rho @ L.conj().T - 0.5 * (L.conj().T @ L @ rho + rho @ L.conj().T @ L)
+            return result
+        for t in (0., 3.7e-11, 1.3e-9):
+            U = np.diag(np.exp(-1j * E[:2] * t))  # lab-frame states of the kept clock states
+            lab_in_rotating_frame = U.conj().T @ dissipator_action(lab, U @ rho @ U.conj().T, t) @ U
+            expected = dissipator_action(rotating, rho, t)
+            np.testing.assert_allclose(lab_in_rotating_frame, expected, rtol=0., atol=1e-8 * np.abs(expected).max())
+        for effective_model in (lab, rotating):
+            same_photon = [operator for operator in effective_model.effective_dissipator.lindblad_operators
+                           if abs(np.asarray(operator.get_matrix(0.))[0, 0]) > 0. and abs(np.asarray(operator.get_matrix(0.))[0, 1]) > 0.]
+            self.assertEqual(len(same_photon), 1)  # <g0|L|g0> (beam 1) and <g0|L|g1> (beam 2) in one operator
 
-    def test_inputs_kept_and_results_read_only(self):
-        """ The eliminator keeps its inputs and exposes its results as read-only properties. """
-        H = self.hamiltonian([-energy for energy in self.E])
-        effective_model = AdiabaticEliminator(H, [self.e], validity_threshold=0.05)
+        D = self.dissipator(self.frame)
+        resolved = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 5e6), [self.e], D)
+        self.assertLess(resolved.max_secular_ratio, 1e-3)
+        with self.assertWarnsRegex(UserWarning, 'secular approximation'):
+            unresolved = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 1e3), [self.e], D)
+        self.assertGreater(unresolved.max_secular_ratio, 0.1)
+
+    def test_interface(self):
+        """ Inputs are kept and results are read-only. Kept states are accepted as reduced-basis states, full-basis states
+            or indices, e.g. for the differential light shift of the clock states,
+            Re |Omega2|^2 / (4 (Delta + delta + i Gamma/2)) - Re |Omega1|^2 / (4 (Delta + i Gamma/2)). """
+        H, D = self.hamiltonian(self.frame), self.dissipator(self.frame)
+        effective_model = AdiabaticEliminator(H, [self.e], D, validity_threshold=0.05)
         self.assertIs(effective_model.full_hamiltonian, H)
-        self.assertIsNone(effective_model.full_dissipator)
+        self.assertIs(effective_model.full_dissipator, D)
         self.assertEqual([level.name for level in effective_model.levels_to_eliminate], [self.e.name])
         self.assertEqual(effective_model.validity_threshold, 0.05)
         self.assertIsNone(effective_model.time_average_oscillating_shifts)
@@ -253,28 +233,27 @@ class TestLambdaSystem(unittest.TestCase):
                 setattr(effective_model, name, None)
         with self.assertRaises(ValueError):
             effective_model.light_shifts[0] = 0.
-        self.assertEqual(effective_model.light_shift_of_state(0), effective_model.light_shifts[0])
 
-    def test_kept_block_passes_through(self):
-        """ Terms among kept states are read from the Hamiltonian's stored entries and passed through unchanged: static and
-            modulated energy shifts, and couplings (modulated, stored in either direction). With a negligible drive to the
-            eliminated state, the effective Hamiltonian equals the kept block of the full one at all times. """
-        frame = [-energy for energy in self.E]
-        shift = lambda t: np.cos(TPI * 3e5 * t)
-        drive = lambda t: np.exp(1j * TPI * 1e5 * t)
-        g0_g1 = np.zeros((3, 3), dtype=complex); g0_g1[0, 1] = TPI * 1e5 * np.exp(0.3j)   # stored as |g0><g1|
-        g1_g0 = np.zeros((3, 3), dtype=complex); g1_g0[1, 0] = TPI * 2e5                   # stored as |g1><g0|
-        operators = [self.coupling_operator(0, TPI * 1., self.omega1),                               # negligible P-Q drive
-                     EnergyShiftOperator.from_vector(self.basis, [TPI * 1e4, -TPI * 2e4, TPI * 5e3]),
-                     EnergyShiftOperator.from_vector(self.basis, [TPI * 3e4, 0., 0.], modulation_function=shift),
-                     CouplingOperator.from_matrix(self.basis, g0_g1, TPI * 7e5, modulation_function=drive),
-                     CouplingOperator.from_matrix(self.basis, g1_g0, -TPI * 4e5)]
-        H = Hamiltonian(self.basis, operators, frame)
-        effective_model = AdiabaticEliminator(H, [self.e])
-        self.assertLess(effective_model.max_perturbation_ratio, 1e-8)
-        for t in (0., 1.7e-7, 3.9e-6):
-            np.testing.assert_allclose(np.asarray(effective_model.effective_hamiltonian.get_matrix(t)), np.asarray(H.get_matrix(t))[:2, :2],
-                                       rtol=0., atol=1e-6)
+        # Decay rate of |e> in the dissipator: the partial rate into the basis states, sum_L |<g|L|e>|^2 (not 1 / lifetime).
+        Gamma = sum(np.sum(np.abs(np.asarray(L.get_matrix(0.))[:, 2])**2) for L in D.lindblad_operators)
+        shift = lambda rabi, detuning: np.real(abs(rabi)**2 / (4. * (detuning + 0.5j * Gamma)))
+        expected = shift(self.Omega2, self.Delta + self.delta) - shift(self.Omega1, self.Delta)
+        reduced_g0, reduced_g1 = effective_model.reduced_basis.states
+        full_g0, full_g1 = effective_model.kept_states
+        self.assertIsNot(full_g1, reduced_g1)
+        for g1, g0 in ((reduced_g1, reduced_g0), (full_g1, full_g0), (1, 0), (full_g1, 0)):
+            self.assertAlmostEqual(effective_model.differential_light_shift_between_states(g1, g0) / expected, 1., places=9)
+        self.assertEqual(effective_model.differential_light_shift_between_states(full_g0, full_g1),
+                         -effective_model.differential_light_shift_between_states(full_g1, full_g0))
+        self.assertEqual(effective_model.light_shift_of_state(0), effective_model.light_shifts[0])
+        for method in ('light_shift_of_state', 'scattering_rate_of_state', 'rayleigh_scattering_rate_of_state', 'raman_scattering_rate_of_state'):
+            self.assertEqual(getattr(effective_model, method)(full_g1), getattr(effective_model, method)(reduced_g1))
+        self.assertEqual(effective_model.elastic_dephasing_rate_between_states(full_g0, full_g1),
+                         effective_model.elastic_dephasing_rate_between_states(0, 1))
+        with self.assertRaisesRegex(IonSimError, 'is eliminated'):
+            effective_model.light_shift_of_state(effective_model.eliminated_states[0])
+        with self.assertRaisesRegex(IonSimError, 'out of range'):
+            effective_model.light_shift_of_state(2)
 
 
 class TestFullVersusEffective(unittest.TestCase):
@@ -340,59 +319,33 @@ class TestYb355(unittest.TestCase):
             cls.results[coherent] = cls.H.adiabatically_eliminate(cls.excited, D)
 
     def closed_forms(self):
-        """ Scalar light shift sum_J Omega_J^2 / (12 Delta_J) and scattering rate sum_J Gamma_J Omega_J^2 / (12 Delta_J^2),
-            with Omega_J = E0 <S||er||P_J> / hbar (1/3 of the line strength for pi light out of J = 1/2). """
+        """ Scalar light shift sum_J Omega_J^2 / (12 Delta_J), its counter-rotating part -sum_J Omega_J^2 / (12 (omega + omega_J)),
+            and the scattering rate sum_J Gamma_J Omega_J^2 / (12 Delta_J^2), with Omega_J = E0 <S||er||P_J> / hbar (1/3 of
+            the line strength for pi light out of J = 1/2). """
         E0 = self.laser.peak_electric_field_magnitude_V_per_m
         s = self.ground[0]
-        shift = scatter = 0.
+        shift = counter_rotating_shift = scatter = 0.
         for J in ('P1/2', 'P3/2'):
             e = next(l for l in self.excited if l.term_symbol == J)
             rabi = E0 * const.e * const.value('Bohr radius') * reduced_dipole_matrix_element(s, e) / const.hbar
-            detuning = self.frequency - (e.fine_energy - s.fine_energy)
+            omega_J = e.fine_energy - s.fine_energy
+            detuning = self.frequency - omega_J
             shift += rabi**2 / 12. / detuning
+            counter_rotating_shift -= rabi**2 / 12. / (self.frequency + omega_J)
             scatter += e.branching_ratios['S1/2'] / e.lifetime * rabi**2 / 12. / detuning**2
-        return shift, scatter
+        return shift, counter_rotating_shift, scatter
 
-    def test_light_shift_and_scattering_rate(self):
-        shift, scatter = self.closed_forms()
+    def test_light_shift_and_scattering(self):
+        """ Sublevel-averaged light shift and scattering rate. The total scattering rate does not depend on the
+            decay-channel representation, but the Rayleigh/Raman split does: with coherent channels the elastic amplitudes
+            of the clock states are nearly equal and the elastic dephasing nearly vanishes; per-path (secular) operators
+            give which-path information and spurious dephasing. """
+        shift, _, scatter = self.closed_forms()
         for effective_model in self.results.values():
             self.assertLess(effective_model.max_perturbation_ratio, 1e-3)
             # the hyperfine corrections average out over the S1/2 sublevels at first order in omega_HF / Delta
             self.assertAlmostEqual(np.mean(effective_model.light_shifts) / shift, 1., delta=1e-4)
             self.assertAlmostEqual(np.mean([effective_model.scattering_rate_of_state(i) for i in range(4)]) / scatter, 1., delta=1e-4)
-
-    def test_counter_rotating_light_shift(self):
-        """ With counter-rotating terms the scalar shift is sum_J Omega_J^2 / 12 [1/Delta_J - 1/(omega + omega_J)]. At 355 nm
-            the P1/2 and P3/2 rotating-wave terms nearly cancel, so the counter-rotating terms change the shift by a large
-            factor. Scattering stays at the rotating-wave level: counter-rotating paths are dropped and reported. """
-        operators = self.laser.build_carrier_coupling_operators(self.basis, [self.atom], self.ground, self.excited, 1, quantization_axis = Z, include_counter_rotating=True)
-        H = Hamiltonian(self.basis, operators, self.frame)
-        D = DissipatorSpontaneousEmission.from_atomic_structure_data(self.basis, self.ground, self.excited, self.frame, coherent_channels=True)
-        effective_model = AdiabaticEliminator(H, self.excited, D, rwa_rate_cutoff=TPI * 1e13)
-        self.assertGreater(len(effective_model.dropped_fast_terms), 0)  # co x counter-rotating cross terms near 2 omega
-        E0 = self.laser.peak_electric_field_magnitude_V_per_m
-        s = self.ground[0]
-        rotating_wave = counter = 0.
-        for J in ('P1/2', 'P3/2'):
-            e = next(l for l in self.excited if l.term_symbol == J)
-            rabi = E0 * const.e * const.value('Bohr radius') * reduced_dipole_matrix_element(s, e) / const.hbar
-            omega_J = e.fine_energy - s.fine_energy
-            rotating_wave += rabi**2 / 12. / (self.frequency - omega_J)
-            counter -= rabi**2 / 12. / (self.frequency + omega_J)
-        self.assertAlmostEqual(np.mean(effective_model.light_shifts) / (rotating_wave + counter), 1., delta=1e-4)
-        self.assertAlmostEqual(np.mean(self.results[True].light_shifts) / rotating_wave, 1., delta=1e-4)
-        self.assertGreater(rotating_wave / (rotating_wave + counter), 2.)  # the rotating-wave shift is >2x too large here
-        # scattering is unchanged (rotating-wave level); the dropped counter-rotating paths are a small incoherent rate
-        rwa = self.results[True]
-        for i in range(4):
-            self.assertAlmostEqual(effective_model.scattering_rate_of_state(i) / rwa.scattering_rate_of_state(i), 1., places=10)
-        self.assertGreater(effective_model.dropped_counter_rotating_scattering_rate, 0.)
-        self.assertLess(effective_model.dropped_counter_rotating_scattering_rate, 1e-2 * sum(rwa.scattering_rate_of_state(i) for i in range(4)))
-
-    def test_coherent_channels_suppress_rayleigh_dephasing(self):
-        """ The total scattering rate does not depend on the decay-channel representation, but the Rayleigh/Raman split
-            does: with coherent channels the elastic amplitudes of the clock states are nearly equal and the elastic
-            dephasing nearly vanishes; per-path (secular) operators give which-path information and spurious dephasing. """
         coherent, secular = self.results[True], self.results[False]
         names = [s.name for s in coherent.reduced_basis.states]
         a, b = names.index('S1/2,0,0'), names.index('S1/2,1,0')
@@ -400,6 +353,27 @@ class TestYb355(unittest.TestCase):
         self.assertLess(coherent.elastic_dephasing_rate_between_states(a, b), 1e-5 * coherent.scattering_rate_of_state(a))
         self.assertGreater(secular.elastic_dephasing_rate_between_states(a, b), 0.1 * secular.scattering_rate_of_state(a))
         np.testing.assert_allclose(coherent.light_shifts, secular.light_shifts, rtol=1e-12)
+
+    def test_counter_rotating_light_shift(self):
+        """ With counter-rotating terms the scalar shift is sum_J Omega_J^2 / 12 [1/Delta_J - 1/(omega + omega_J)]. At 355 nm
+            the P1/2 and P3/2 rotating-wave terms nearly cancel, so the counter-rotating terms change the shift by a large
+            factor. Scattering stays at the rotating-wave level: counter-rotating paths are dropped and reported. """
+        operators = self.laser.build_carrier_coupling_operators(self.basis, [self.atom], self.ground, self.excited, 1,
+                                                                quantization_axis=Z, include_counter_rotating=True)
+        H = Hamiltonian(self.basis, operators, self.frame)
+        D = DissipatorSpontaneousEmission.from_atomic_structure_data(self.basis, self.ground, self.excited, self.frame, coherent_channels=True)
+        effective_model = AdiabaticEliminator(H, self.excited, D, rwa_rate_cutoff=TPI * 1e13)
+        self.assertGreater(len(effective_model.dropped_fast_terms), 0)  # co x counter-rotating cross terms near 2 omega
+        rotating_wave, counter, _ = self.closed_forms()
+        rwa = self.results[True]
+        self.assertAlmostEqual(np.mean(effective_model.light_shifts) / (rotating_wave + counter), 1., delta=1e-4)
+        self.assertAlmostEqual(np.mean(rwa.light_shifts) / rotating_wave, 1., delta=1e-4)
+        self.assertGreater(rotating_wave / (rotating_wave + counter), 2.)  # the rotating-wave shift is >2x too large here
+        # scattering is unchanged (rotating-wave level); the dropped counter-rotating paths are a small incoherent rate
+        for i in range(4):
+            self.assertAlmostEqual(effective_model.scattering_rate_of_state(i) / rwa.scattering_rate_of_state(i), 1., places=10)
+        self.assertGreater(effective_model.dropped_counter_rotating_scattering_rate, 0.)
+        self.assertLess(effective_model.dropped_counter_rotating_scattering_rate, 1e-2 * sum(rwa.scattering_rate_of_state(i) for i in range(4)))
 
 
 if __name__ == '__main__':
