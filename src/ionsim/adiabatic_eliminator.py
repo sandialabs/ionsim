@@ -116,7 +116,7 @@ class AdiabaticEliminator:
             full_hamiltonian, unchanged_operators, couplings_with_denominators)
 
         # 8. Effective dissipator: scattering through eliminated states plus decay among kept states
-        (self._effective_dissipator, self._scattering_operators, self._dropped_counter_rotating_scattering_rate,
+        (self._effective_dissipator, self._scattering_matrices_by_frequency, self._dropped_counter_rotating_scattering_rate,
          self._max_secular_ratio) = self._build_effective_dissipator(
             full_dissipator, lindblad_channels, unchanged_lindblad, couplings_with_denominators)
 
@@ -206,10 +206,11 @@ class AdiabaticEliminator:
         return self._dropped_counter_rotating_scattering_rate
 
     @property
-    def scattering_operators(self) -> list[tuple[Matrix, float]]:
-        """ Effective jump-operator matrices (read-only arrays) on the reduced basis, grouped by photon-frequency [rad/s] of each
-            input Lindblad operator. """ 
-        return list(self._scattering_operators)
+    def scattering_matrices_by_frequency(self) -> list[tuple[Matrix, float]]:
+        """ (matrix, nu) pairs: the scattering part of the effective jump operators as a Matrix on the reduced basis (no decay),  
+              where entry [g, p] is the amplitude from kept state p to g, with the photon frequency nu [rad/s] of its group. 
+            One pair per photon frequency of each input Lindblad operator, so nu can repeat. """
+        return list(self._scattering_matrices_by_frequency)
 
     # ---- Scattering and light-shift queries ----
     # Each accepts a kept state as a state of reduced_basis, the same state of the full basis (an element of
@@ -243,12 +244,12 @@ class AdiabaticEliminator:
     def scattering_rate_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Total photon-scattering rate (1/s) of a kept state p, sum_L sum_g |L_eff(g, p)|^2. """
         p = self._index_of_state(state)
-        return float(sum(np.sum(np.abs(matrix[:, p])**2) for matrix, _ in self._scattering_operators))
+        return float(sum(np.sum(np.abs(matrix[:, p])**2) for matrix, _ in self._scattering_matrices_by_frequency))
 
     def rayleigh_scattering_rate_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Elastic (Rayleigh) scattering rate (1/s) of a kept state p, sum_L |L_eff(p, p)|^2. """
         p = self._index_of_state(state)
-        return float(sum(np.abs(matrix[p, p])**2 for matrix, _ in self._scattering_operators))
+        return float(sum(np.abs(matrix[p, p])**2 for matrix, _ in self._scattering_matrices_by_frequency))
 
     def raman_scattering_rate_of_state(self, state: EnergyEigenstate | int, final_state: EnergyEigenstate | int | None = None) -> float:
         """ Inelastic (Raman) scattering rate (1/s) of a kept state, to final_state or to all other states. """
@@ -258,13 +259,13 @@ class AdiabaticEliminator:
         g = self._index_of_state(final_state)
         if g == p:
             raise IonSimError("The final state of Raman scattering must differ from the initial state.")
-        return float(sum(np.abs(matrix[g, p])**2 for matrix, _ in self._scattering_operators))
+        return float(sum(np.abs(matrix[g, p])**2 for matrix, _ in self._scattering_matrices_by_frequency))
 
     def elastic_dephasing_rate_between_states(self, state_a: EnergyEigenstate | int, state_b: EnergyEigenstate | int) -> float:
         """ Decay rate (1/s) of the coherence between two kept states a and b by elastic scattering alone,
             1/2 sum_L |L_eff(a, a) - L_eff(b, b)|^2: only scattering that distinguishes the states dephases them. """
         a, b = self._index_of_state(state_a), self._index_of_state(state_b)
-        return float(0.5 * sum(np.abs(matrix[a, a] - matrix[b, b])**2 for matrix, _ in self._scattering_operators))
+        return float(0.5 * sum(np.abs(matrix[a, a] - matrix[b, b])**2 for matrix, _ in self._scattering_matrices_by_frequency))
 
     # Steps of the elimination, called in order by __init__ 
     def _partition_basis(self, basis: StandardBasis, levels_to_eliminate: list[EnergyLevel]) -> tuple[list[int], list[int], StandardBasis]:
@@ -525,12 +526,12 @@ class AdiabaticEliminator:
                                     couplings_with_denominators: dict) -> tuple:
         """ L_eff (class docstring): one Lindblad operator per photon-frequency group of the elements of each input Lindblad
             operator, each element with its own time dependence. Returns (effective Dissipator or None, scattering
-            operators, dropped counter-rotating scattering rate, max secular ratio). """
+            matrices by frequency, dropped counter-rotating scattering rate, max secular ratio). """
         if dissipator is None:
             return None, [], 0., 0.
         reduced_basis, reduced_index, n_kept = self._reduced_basis, self._full_to_reduced_basis_index_map, len(self._P)
         rotating_frame_energies = np.asarray(dissipator.rotating_frame_energies, dtype=float)  
-        reduced_frame_energies = [float(frame[p]) for p in self._P]
+        reduced_frame_energies = [float(rotating_frame_energies[p]) for p in self._P]
         resolution, validity_threshold = self._frequency_resolution, self._validity_threshold
         state_energies = np.array([state.energy for state in dissipator.basis.states])
 
@@ -541,7 +542,7 @@ class AdiabaticEliminator:
 
         distinct_photon_frequencies = []  # see _rate_as_key
         dropped_rate, max_secular_ratio = 0., 0.
-        scattering_operators, lindblad_operators = [], []
+        scattering_matrices_by_frequency, lindblad_operators = [], []
         for channel, unchanged in zip(lindblad_channels, unchanged_lindblad):
             # This input operator's elements summed per photon frequency nu, {nu: {(reduced g, reduced p): [amplitude, total
             # rate in the frame]}}: the scattering alone, and the scattering with the unchanged decay among kept states.
@@ -570,7 +571,7 @@ class AdiabaticEliminator:
                 matrix = _matrix_from_entries(entries, n_kept)
                 if np.max(np.abs(matrix)) >= SMALLEST_ENERGY_SCALE:
                     matrix.flags.writeable = False
-                    scattering_operators.append((matrix, nu))
+                    scattering_matrices_by_frequency.append((matrix, nu))
             groups = []  # (norm, photon frequency) of this input operator's effective operators
             for nu, entries in sorted(all_elements.items()):
                 matrix = _matrix_from_entries(entries, n_kept)
@@ -587,7 +588,7 @@ class AdiabaticEliminator:
                           f"exceeds validity_threshold {validity_threshold}.", stacklevel=3)
         effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame_energies, dissipator.sparse)
                                 if lindblad_operators else None)
-        return effective_dissipator, scattering_operators, float(dropped_rate), float(max_secular_ratio)
+        return effective_dissipator, scattering_matrices_by_frequency, float(dropped_rate), float(max_secular_ratio)
 
 
 ### Helper functions
