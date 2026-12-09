@@ -337,6 +337,25 @@ class TestDissipators(unittest.TestCase):
                         np.testing.assert_allclose(operator.left_multiply_by(x, t), x @ O, rtol=1e-12, atol=1e-8)
                         np.testing.assert_allclose(operator.left_multiply_by(x, t, adjoint=True), x @ O.conj().T, rtol=1e-12, atol=1e-8)
 
+    def test_multi_operator_stored_entries_sum_to_matrix(self):
+        ''' Test that the stored entries of a composite operator, strength * f(t) * exp(-1j rate t) |row><column|, sum to its matrix,
+        for a time-dependent coupling, a modulated energy shift and a complex prefactor, and that no entry has zero strength.'''
+        qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+        basis = StandardBasis([qubit])
+        frame_energies = [-state.energy for state in basis.states]
+        detuned_frequency = qubit.energy_levels[1].energy - qubit.energy_levels[0].energy + 2*np.pi*1e6  # time dependent in the frame
+        operators = [CouplingOperator.from_matrix(basis, 1e5 * Pauli.minus, detuned_frequency, modulation_function=lambda t: np.cos(2*np.pi*1e5 * t)),
+                     EnergyShiftOperator.from_matrix(basis, 1e4 * Pauli.Z, modulation_function=lambda t: np.exp(1j * 2*np.pi*2e5 * t))]
+        operator = MultiOperator(basis, operators, frame_energies, prefactor=0.3 + 0.4j)
+        entries = operator.stored_entries()
+        self.assertTrue(all(strength != 0 for _, _, strength, _, _ in entries))
+        for t in [0., 1.3e-6]:
+            O = np.zeros((2, 2), dtype=complex)
+            for row, column, strength, rate, f in entries:
+                O[row, column] += strength * (1. if f is None else f(t)) * np.exp(-1j * rate * t)
+            with self.subTest(t=t):
+                np.testing.assert_allclose(O, operator.get_matrix(t), rtol=1e-12, atol=1e-8)
+
     def test_multi_operator_with_no_terms_is_zero(self):
         ''' Test that a MultiOperator with no operators is the zero operator when applied as well as built.'''
         qubit = AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])

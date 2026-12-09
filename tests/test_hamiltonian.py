@@ -71,6 +71,11 @@ class TestHamiltonian(unittest.TestCase):
                             assert_array_close(H, 0.7 * (H0 + mod(t) * shift.static_matrix), rtol=1e-12, atol=1e-8)
                         assert_array_close(hamiltonian.right_multiply_by(wavefunction, t), H @ wavefunction, rtol=1e-12, atol=1e-8)
                         assert_array_close(hamiltonian.right_multiply_by(matrix, t), H @ matrix, rtol=1e-12, atol=1e-8)
+                        # the stored entries (with H0, the conjugate couplings and the prefactor) sum to H(t)
+                        H_from_entries = np.zeros((4, 4), dtype=complex)
+                        for row, column, strength, rate, f in hamiltonian.stored_entries():
+                            H_from_entries[row, column] += strength * (1. if f is None else f(t)) * np.exp(-1j * rate * t)
+                        assert_array_close(H_from_entries, H, rtol=1e-12, atol=1e-8)
 
     def test_evolve_wavefunction(self):
         """Test the evolution of a wavefunction."""

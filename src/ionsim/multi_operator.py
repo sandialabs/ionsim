@@ -9,6 +9,7 @@
 
 import numpy as np
 from dataclasses import dataclass
+from typing import Callable
 from scipy.sparse import csr_matrix, coo_matrix
 from functools import cached_property
 
@@ -174,6 +175,18 @@ class MultiOperator():
             """ The 0/1 matrix of shape (size, number of entries) that adds entry k into targets[k]. """
             return csr_matrix((np.ones(len(targets)), (targets, np.arange(len(targets)))), shape=(self.size, len(targets)))
         return CooEntries(rows, columns, strengths, rates, term_indices, scatter(rows), scatter(columns))
+
+    def stored_entries(self) -> list[tuple[int, int, complex, float, Callable | None]]:
+        """ The stored entries as a list of (row, column, strength, rate, modulation_function), 
+            The entries sum to the operator: get_matrix(t) = sum of strength * f(t) * exp(-1j rate t) |row><column| 
+                strength includes the prefactor (unlike coo_entries.strengths); entries with zero strength are left out,
+                rate is in the operator's frame, a position (row, column) can appear in more than one entry, 
+                a Hamiltonian's entries include H0 and the Hermitian conjugates of its couplings. """
+        entries = self.coo_entries
+        modulation_functions = [modulation_function for _, _, modulation_function in self.terms]
+        return [(int(row), int(column), complex(self.prefactor * strength), float(rate), modulation_functions[term])
+                for row, column, strength, rate, term
+                in zip(entries.rows, entries.columns, entries.strengths, entries.rates, entries.term_indices) if strength != 0]
 
     def _evaluate_entries(self, t: float) -> Vector:
         """ The values of the stored entries at time t: prefactor * strength * exp(-1j rate t) * f(t), with f the modulation of the term. """
