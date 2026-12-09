@@ -111,7 +111,7 @@ class AdiabaticEliminator:
         couplings_with_denominators, self._max_perturbation_ratio = self._compute_denominators(couplings_to_Q, energies, gammas)
 
         # 7. Effective Hamiltonian: terms among kept states plus the second-order terms
-        (self._effective_hamiltonian, self._light_shifts, self._averaged_out_shifts, self._modulated_shifts,
+        (self._effective_hamiltonian, self._light_shift_operator, self._averaged_out_shifts, self._modulated_shifts,
          self._dropped_fast_terms) = self._build_effective_hamiltonian(
             full_hamiltonian, unchanged_operators, couplings_with_denominators)
 
@@ -166,13 +166,15 @@ class AdiabaticEliminator:
         return [self._full_hamiltonian.basis.states[i] for i in self._Q]
 
     @property
-    def light_shifts(self) -> Vector: 
-        """ Static light shift (rad/s) of each reduced state from the elimination (read-only array): the real part of the
-            second-order diagonal terms at zero rate, i.e. the AC Stark shifts in the bare-state basis (not the eigenvalue
-            shifts of resonantly coupled kept states). It is one unmodulated EnergyShiftOperator of effective_hamiltonian.
+    def light_shifts(self) -> EnergyShiftOperator:
+        """ Static light shifts (rad/s) from the elimination, as an unmodulated EnergyShiftOperator on the reduced_basis that
+            effective_hamiltonian contains (no elements if there are none): the real part of the second-order diagonal terms at zero rate, 
+            Shifts below config.SMALLEST_ENERGY_SCALE are omitted. 
+
             Not included: the input's own energy shifts, averaged_out_shifts (zero on average) and modulated_shifts (their
-            own operators); the imaginary part, the loss, is the scattering in effective_dissipator. """
-        return self._light_shifts
+            own operators); the imaginary part, the loss, is the scattering in effective_dissipator. 
+        """
+        return self._light_shift_operator
 
     @property
     def max_perturbation_ratio(self) -> float:
@@ -188,7 +190,7 @@ class AdiabaticEliminator:
 
     @property
     def modulated_shifts(self) -> list[dict]:
-        """ Oscillating diagonal terms a e^{-iwt} + c.c. kept in effective_hamiltonian as modulated energy shifts
+        """ Oscillating diagonal terms a e^{-iwt} + c.c. kept in effective_hamiltonian as modulated energy shifts with amplitude |a|
             2|a| cos(w t - arg a); dicts with the keys of averaged_out_shifts. """
         return [dict(term) for term in self._modulated_shifts]
 
@@ -202,8 +204,8 @@ class AdiabaticEliminator:
     def dropped_fast_terms(self) -> list[dict]:
         """ Terms amplitude e^{-i rate t} |row_state><column_state| of the effective Hamiltonian dropped because |rate| >
             rwa_rate_cutoff, each a dict with keys 'row_state', 'column_state' (reduced states, row_state first in
-            reduced_basis), 'amplitude' (rad/s) and 'rate' (rad/s, in the frame). Each term's Hermitian conjugate was dropped
-            too and is not listed. """
+            reduced_basis), 'amplitude' (rad/s) and 'frame_shifted_rate' (rad/s: the rate in the rotating frame, which is
+            what rwa_rate_cutoff is compared with). Each term's Hermitian conjugate was dropped too and is not listed. """
         return [dict(term) for term in self._dropped_fast_terms]
 
     @property
@@ -241,7 +243,7 @@ class AdiabaticEliminator:
 
     def light_shift_of_state(self, state: EnergyEigenstate | int) -> float:
         """ Light shift (rad/s) of a kept state; see light_shifts. """
-        return float(self._light_shifts[self._index_of_state(state)])
+        return float(np.real(self._light_shift_operator.static_vector[self._index_of_state(state)]))
 
     def differential_light_shift_between_states(self, state_1: EnergyEigenstate | int, state_2: EnergyEigenstate | int) -> float:
         """ light_shift_of_state(state_1) - light_shift_of_state(state_2) (rad/s): the shift of the transition frequency
@@ -451,7 +453,8 @@ class AdiabaticEliminator:
         return couplings_with_denominators, float(max_ratio)
 
     def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator], couplings_with_denominators: dict) -> tuple:
-        """ H_eff (class docstring). Returns (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept oscillating shifts, dropped fast terms). """
+        """ H_eff (class docstring). Returns (effective Hamiltonian, light-shift operator, averaged-out shifts, modulated
+            shifts, dropped fast terms). """
         reduced_basis, reduced_states = self._reduced_basis, self._reduced_basis.states
         reduced_frame_energies = [float(hamiltonian.rotating_frame_energies[p]) for p in self._P]
         reduced_index, n_kept = self._full_to_reduced_basis_index_map, len(self._P)
@@ -488,7 +491,7 @@ class AdiabaticEliminator:
             if rwa_rate_cutoff is not None and abs(rate) > rwa_rate_cutoff:
                 if row != column or rate > 0.:  # report each diagonal c.c. pair once
                     dropped_fast_terms.append({'row_state': reduced_states[row], 'column_state': reduced_states[column],
-                                               'amplitude': amplitude, 'rate': rate})
+                                               'amplitude': amplitude, 'frame_shifted_rate': rate})
                 continue
 
             # Build CouplingOperator 
@@ -512,12 +515,12 @@ class AdiabaticEliminator:
                     modulated_shifts.append(shift_term)
                     shift = EnergyShift.from_state(reduced_states[row], 2. * abs(amplitude))
                     output_operators.append(EnergyShiftOperator(reduced_basis, [shift], _cosine(rate, np.angle(amplitude))))
-        light_shifts.flags.writeable = False
         for couplings in second_order_couplings.values():
             output_operators.append(CouplingOperator(reduced_basis, couplings))
-        # Build energy shift operator for light shifts 
-        if np.any(np.abs(light_shifts) > SMALLEST_ENERGY_SCALE):
-            output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, light_shifts))
+        # Build energy shift operator for light shifts
+        light_shift_operator = EnergyShiftOperator.from_vector(reduced_basis, light_shifts)
+        if light_shift_operator.elements:
+            output_operators.append(light_shift_operator)
 
         large = [term for term in averaged_out_shifts if term['epsilon'] > validity_threshold]
         if large:
@@ -528,7 +531,7 @@ class AdiabaticEliminator:
 
         # Build and return effective Hamiltonian model  
         effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame_energies, hamiltonian.sparse)
-        return effective_hamiltonian, light_shifts, averaged_out_shifts, modulated_shifts, dropped_fast_terms
+        return effective_hamiltonian, light_shift_operator, averaged_out_shifts, modulated_shifts, dropped_fast_terms
 
     def _build_effective_dissipator(self, dissipator: Dissipator | None, lindblad_channels: list, unchanged_lindblad: list,
                                     couplings_with_denominators: dict) -> tuple:

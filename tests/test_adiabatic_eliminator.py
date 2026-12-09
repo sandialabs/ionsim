@@ -28,6 +28,11 @@ from ionsim.ionsim_error import IonSimError
 TPI = 2. * np.pi
 X, Y, Z = np.eye(3)
 
+def light_shift_vector(effective_model):
+    """ The light shift (rad/s) of each reduced state, read from the light-shift operator. """
+    return np.real(effective_model.light_shifts.static_vector)
+
+
 def evolve(lindbladian, rho0, times):
     """ Density matrices at the given times, from the vectorized master equation. """
     ode_options = {'ode_solver': 'zvode', 'rtol': 1e-7, 'atol': 1e-10}
@@ -79,7 +84,7 @@ class TestLambdaSystem(unittest.TestCase):
         effective_model = self.hamiltonian(self.frame).adiabatically_eliminate([self.e])
         self.assertEqual([s.name for s in effective_model.reduced_basis.states], ['S1/2,0,0', 'S1/2,1,0'])
         Delta1, Delta2 = self.Delta, self.Delta + self.delta
-        np.testing.assert_allclose(effective_model.light_shifts, [abs(self.Omega1)**2 / (4 * Delta1), abs(self.Omega2)**2 / (4 * Delta2)], rtol=1e-10)
+        np.testing.assert_allclose(light_shift_vector(effective_model), [abs(self.Omega1)**2 / (4 * Delta1), abs(self.Omega2)**2 / (4 * Delta2)], rtol=1e-10)
         expected = np.conj(self.Omega1) * self.Omega2 / 8. * (1. / Delta1 + 1. / Delta2)
         for t in (0., 1.3e-7, 4.1e-7):
             H = np.asarray(effective_model.effective_hamiltonian.get_matrix(t))
@@ -95,7 +100,7 @@ class TestLambdaSystem(unittest.TestCase):
 
         # Frame independence: the rotating frame f = -E is the lab frame transformed by U = exp(i diag(E) t).
         lab = AdiabaticEliminator(self.hamiltonian([0.] * 3), [self.e])
-        np.testing.assert_allclose(lab.light_shifts, effective_model.light_shifts, rtol=1e-9)
+        np.testing.assert_allclose(light_shift_vector(lab), light_shift_vector(effective_model), rtol=1e-9)
         t = 2.7e-7
         U = np.diag(np.exp(1j * np.array(self.E[:2]) * t))
         H_lab = U @ np.asarray(lab.effective_hamiltonian.get_matrix(t)) @ U.conj().T
@@ -165,7 +170,7 @@ class TestLambdaSystem(unittest.TestCase):
         cut = AdiabaticEliminator(H, [self.e], rwa_rate_cutoff=TPI * 1e9)
         self.assertEqual(full.dropped_fast_terms, [])
         splitting = self.E[1] - self.E[0]
-        fast_rates = sorted(abs(term['rate']) for term in cut.dropped_fast_terms)
+        fast_rates = sorted(abs(term['frame_shifted_rate']) for term in cut.dropped_fast_terms)
         self.assertGreater(len(fast_rates), 0)
         for rate in fast_rates:
             self.assertTrue(abs(rate / splitting - 1.) < 0.01 or abs(rate / (2. * splitting) - 1.) < 0.01, rate / splitting)
@@ -176,7 +181,7 @@ class TestLambdaSystem(unittest.TestCase):
                                1e-3 * abs(expected))
         # light shifts now include the off-resonant leg of each laser: |O|^2/(4 Delta') with Delta' shifted by the splitting
         expected_shift_0 = abs(self.Omega1)**2 / (4 * self.Delta) + abs(self.Omega2)**2 / (4 * (self.Delta + self.delta - splitting))
-        self.assertAlmostEqual(cut.light_shifts[0] / expected_shift_0, 1., places=6)
+        self.assertAlmostEqual(cut.light_shift_of_state(0) / expected_shift_0, 1., places=6)
 
     def test_effective_dissipator(self):
         """ Scattering amplitudes are grouped by photon frequency, which does not depend on the frame. On two-photon
@@ -229,9 +234,13 @@ class TestLambdaSystem(unittest.TestCase):
                      'frequency_resolution'):
             with self.assertRaises(AttributeError):
                 setattr(effective_model, name, None)
-        for name in ('light_shifts', 'dropped_counter_rotating_scattering_rates'):
-            with self.assertRaises(ValueError):
-                getattr(effective_model, name)[0] = 0.
+        with self.assertRaises(ValueError):
+            effective_model.dropped_counter_rotating_scattering_rates[0] = 0.
+        # light_shifts is the light-shift operator of the effective Hamiltonian, on the reduced basis
+        self.assertTrue(any(operator is effective_model.light_shifts
+                            for operator in effective_model.effective_hamiltonian.energy_shift_operators))
+        self.assertTrue(all(any(shift.row_state is state for state in effective_model.reduced_basis.states)
+                            for shift in effective_model.light_shifts.elements))
         no_dissipator = AdiabaticEliminator(H, [self.e])
         self.assertIsNone(no_dissipator.effective_dissipator)
         dropped = no_dissipator.dropped_counter_rotating_scattering_rates
@@ -249,7 +258,7 @@ class TestLambdaSystem(unittest.TestCase):
             self.assertAlmostEqual(effective_model.differential_light_shift_between_states(g1, g0) / expected, 1., places=9)
         self.assertEqual(effective_model.differential_light_shift_between_states(full_g0, full_g1),
                          -effective_model.differential_light_shift_between_states(full_g1, full_g0))
-        self.assertEqual(effective_model.light_shift_of_state(0), effective_model.light_shifts[0])
+        self.assertEqual(effective_model.light_shift_of_state(0), light_shift_vector(effective_model)[0])
         for method in ('light_shift_of_state', 'scattering_rate_of_state', 'rayleigh_scattering_rate_of_state', 'raman_scattering_rate_of_state'):
             self.assertEqual(getattr(effective_model, method)(full_g1), getattr(effective_model, method)(reduced_g1))
         self.assertEqual(effective_model.elastic_dephasing_rate_between_states(full_g0, full_g1),
@@ -377,7 +386,7 @@ class TestYb355(unittest.TestCase):
         for effective_model in self.results.values():
             self.assertLess(effective_model.max_perturbation_ratio, 1e-3)
             # the hyperfine corrections average out over the S1/2 sublevels at first order in omega_HF / Delta
-            self.assertAlmostEqual(np.mean(effective_model.light_shifts) / shift, 1., delta=1e-4)
+            self.assertAlmostEqual(np.mean(light_shift_vector(effective_model)) / shift, 1., delta=1e-4)
             self.assertAlmostEqual(np.mean([effective_model.scattering_rate_of_state(i) for i in range(4)]) / scatter, 1., delta=1e-4)
         coherent, secular = self.results[True], self.results[False]
         names = [s.name for s in coherent.reduced_basis.states]
@@ -385,7 +394,7 @@ class TestYb355(unittest.TestCase):
         self.assertAlmostEqual(coherent.scattering_rate_of_state(a) / secular.scattering_rate_of_state(a), 1., places=10)
         self.assertLess(coherent.elastic_dephasing_rate_between_states(a, b), 1e-5 * coherent.scattering_rate_of_state(a))
         self.assertGreater(secular.elastic_dephasing_rate_between_states(a, b), 0.1 * secular.scattering_rate_of_state(a))
-        np.testing.assert_allclose(coherent.light_shifts, secular.light_shifts, rtol=1e-12)
+        np.testing.assert_allclose(light_shift_vector(coherent), light_shift_vector(secular), rtol=1e-12)
 
     def test_counter_rotating_light_shift(self):
         """ With counter-rotating terms the scalar shift is sum_J Omega_J^2 / 12 [1/Delta_J - 1/(omega + omega_J)]. At 355 nm
@@ -399,8 +408,8 @@ class TestYb355(unittest.TestCase):
         self.assertGreater(len(effective_model.dropped_fast_terms), 0)  # co x counter-rotating cross terms near 2 omega
         rotating_wave, counter, _ = self.closed_forms()
         rwa = self.results[True]
-        self.assertAlmostEqual(np.mean(effective_model.light_shifts) / (rotating_wave + counter), 1., delta=1e-4)
-        self.assertAlmostEqual(np.mean(rwa.light_shifts) / rotating_wave, 1., delta=1e-4)
+        self.assertAlmostEqual(np.mean(light_shift_vector(effective_model)) / (rotating_wave + counter), 1., delta=1e-4)
+        self.assertAlmostEqual(np.mean(light_shift_vector(rwa)) / rotating_wave, 1., delta=1e-4)
         self.assertGreater(rotating_wave / (rotating_wave + counter), 2.)  # the rotating-wave shift is >2x too large here
         # scattering is unchanged (rotating-wave level); the dropped counter-rotating paths are a small incoherent rate
         for i in range(4):
