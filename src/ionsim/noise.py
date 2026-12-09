@@ -61,10 +61,7 @@ class Noise:
 
     def quadrature_weights(self) -> np.ndarray:
         """ Weights w_k such that sum_k w_k f(x_k) is the trapezoid-rule estimate of the integral of p(x) f(x) over the
-                domain arguments x_k, where p is the probability density function.
-
-            The weights are not renormalized, so they sum to the trapezoid estimate of the probability inside the domain.
-        """
+                domain arguments x_k, where p is the probability density function. Weights are normalized. """
         domain_arguments = np.asarray(self.domain_arguments, dtype=float)
         if domain_arguments.ndim != 1 or len(domain_arguments) < 2:
             raise IonSimError(f'Noise needs at least two domain arguments to average over, got {self.domain_arguments}.')
@@ -74,10 +71,15 @@ class Noise:
         weights = np.zeros(len(domain_arguments))
         weights[:-1] += spacings / 2
         weights[1:] += spacings / 2
+        # Normalize weights: 
+        total = weights.sum()
+        if not total > 0:
+            raise IonSimError('The probability density function of the noise is zero at every domain argument.')
+        weights /= total
         return weights * np.array([self.probability_density_function(x) for x in domain_arguments])
 
     def average_matrix_function(self, matrix_function: Callable[[float], Matrix]) -> np.ndarray:
-        """ Average matrix_function(delta) over the noise, sum_k w_k matrix_function(x_k), with the quadrature_weights.
+        """ Average matrix_function(delta) over the noise, sum_k w_k matrix_function(x_k), with the quadrature_weights w_k.
 
             Only a running sum and the current evaluation are held in memory, rather than one matrix per domain argument.
             Domain arguments with zero weight are not evaluated. Returns a dense complex array.
@@ -99,7 +101,6 @@ class Noise:
 
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""
-
         @wraps(matrix_function)
         def wrapper(*args, **kwargs):
             # Locate the named parameter in the arguments, either
