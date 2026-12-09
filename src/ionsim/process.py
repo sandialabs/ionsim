@@ -364,6 +364,7 @@ class Circuit(Process):
         if deterministic: 
             process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
             return cls(gates[0].basis, process_matrix, gates)
+        # TODO: make circuit noise averaging more memory efficient 
         pmats_list = []
 
         for gate in gates:
