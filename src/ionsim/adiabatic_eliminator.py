@@ -99,7 +99,7 @@ class AdiabaticEliminator:
         self._P, self._Q, self._reduced_basis = self._partition_basis(full_hamiltonian.basis, list(levels_to_eliminate))
         self._full_to_reduced_basis_index_map = {p: a for a, p in enumerate(self._P)}
 
-        # 3. Determine frequency resolution: rates closer than it are treated as equal
+        # 3. Determine frequency resolution based on model's frequency scales: rates closer than it are treated as equal
         self._frequency_resolution = self._compute_frequency_resolution(full_hamiltonian, full_dissipator)
 
         # 4. Read the Hamiltonian: energies, operators among kept states, and couplings to eliminated states
@@ -108,18 +108,21 @@ class AdiabaticEliminator:
         # 5. Read the dissipator: decay rates of eliminated states, scattering channels, and decay among kept states
         gammas, lindblad_channels, unchanged_lindblad = self._read_dissipator(full_dissipator)
 
-        # 6. Denominators D = E_p + w - E_q + i Gamma_q / 2 of the couplings to eliminated states, and the expansion parameter
+        # 6. Compute denominators D = E_p + w - E_q + i Gamma_q / 2 of the (second-order) couplings to eliminated states, and the expansion parameter
         couplings_with_denominators, self._max_perturbation_ratio = self._compute_denominators(couplings_to_Q, energies, gammas)
 
-        # 7. Effective Hamiltonian: terms among kept states plus the second-order terms
+        # 7. Build effective Hamiltonian: terms among kept states plus the second-order terms
         (self._effective_hamiltonian, self._light_shift_operator, self._averaged_out_shifts, self._modulated_shifts,
-         self._dropped_fast_terms) = self._build_effective_hamiltonian(
-            full_hamiltonian, unchanged_operators, couplings_with_denominators)
+         self._dropped_fast_terms) = self._build_effective_hamiltonian(full_hamiltonian, unchanged_operators, couplings_with_denominators)
 
-        # 8. Effective dissipator: scattering through eliminated states plus decay among kept states
+        # 8. Build effective dissipator: scattering through eliminated states plus decay among kept states
         (self._effective_dissipator, self._scattering_matrices_by_frequency, self._dropped_counter_rotating_scattering_rates,
-         self._max_secular_ratio) = self._build_effective_dissipator(
-            full_dissipator, lindblad_channels, unchanged_lindblad, couplings_with_denominators)
+         self._max_secular_ratio) = self._build_effective_dissipator(full_dissipator, lindblad_channels, 
+                                                                    unchanged_lindblad, couplings_with_denominators)
+
+        # 9. Build effective Lindbladian 
+        #self._effective_lindbladian = Lindbladian(self._effective_hamiltonian, self._effective_dissipator)
+
 
     ### Full model and frequency resolution
     @property
@@ -150,6 +153,12 @@ class AdiabaticEliminator:
         """ Effective Dissipator on reduced_basis (scattering plus any decay among kept states), or None without a
             dissipator input. """
         return self._effective_dissipator
+
+    @cached_property
+    def effective_lindbladian(self) -> Lindbladian:
+        """ Effective Dissipator on reduced_basis (scattering plus any decay among kept states), or None without a
+            dissipator input. """
+        return self._effective_lindbladian
 
     @property
     def reduced_basis(self) -> StandardBasis:
@@ -546,7 +555,7 @@ class AdiabaticEliminator:
             return None, [], dropped_rates, 0.
         rotating_frame_energies = np.asarray(dissipator.rotating_frame_energies, dtype=float)  
         reduced_frame_energies = [float(rotating_frame_energies[p]) for p in self._P]
-        resolution, validity_threshold = self._frequency_resolution, self._validity_threshold
+        freq_resolution, validity_threshold = self._frequency_resolution, self._validity_threshold
         state_energies = np.array([state.energy for state in dissipator.basis.states])
 
         def photon_frequency(g: int, p: int, rate: float) -> float:
@@ -576,12 +585,12 @@ class AdiabaticEliminator:
                         # before absorption, is outside it), so these paths are dropped and their incoherent rate reported.
                         dropped_rates[reduced_index[p]] += abs(scattering_amplitude)**2
                         continue
-                    nu = _rate_as_key(nu, distinct_photon_frequencies, resolution)
+                    nu = _rate_as_key(nu, distinct_photon_frequencies, freq_resolution)
                     for elements in (scattering, all_elements):
                         entry = elements.setdefault(nu, {}).setdefault((reduced_index[g], reduced_index[p]), [0., total_rate])
                         entry[0] += scattering_amplitude
             for g, e, decay_amplitude, rate in unchanged:
-                nu = _rate_as_key(photon_frequency(g, e, rate), distinct_photon_frequencies, resolution)
+                nu = _rate_as_key(photon_frequency(g, e, rate), distinct_photon_frequencies, freq_resolution)
                 entry = all_elements.setdefault(nu, {}).setdefault((reduced_index[g], reduced_index[e]), [0., rate])
                 entry[0] += decay_amplitude
 
@@ -597,7 +606,7 @@ class AdiabaticEliminator:
                 if np.max(np.abs(matrix)) < SMALLEST_ENERGY_SCALE:
                     continue
                 groups.append((np.linalg.norm(matrix, 2), nu))
-                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, resolution,
+                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, freq_resolution,
                                                             dissipator.sparse))
             # compute and then check max secular ratio to check approximation  
             for i, (norm_i, nu_i) in enumerate(groups):
@@ -616,13 +625,13 @@ class AdiabaticEliminator:
 
 
 ### Helper functions
-def _rate_as_key(rate: float, distinct_rates: list[float], resolution: float) -> float:
-    """ rate, standardized as a dictionary key: two rates closer than resolution are equal up to floating-point error so they must give the same key.
+def _rate_as_key(rate: float, distinct_rates: list[float], frequency_resolution: float) -> float:
+    """ rate, standardized as a dictionary key: two rates closer than frequency_resolution are equal up to floating-point error so they must give the same key.
 
         distinct_rates holds the keys returned so far for one dictionary (the caller starts it empty). 
-        Returns the key in distinct_rates within resolution of rate if there is one; otherwise rate itself, which becomes a new key. """
+        Returns the key in distinct_rates within frequency_resolution of rate if there is one; otherwise rate itself, which becomes a new key. """
     for key in distinct_rates:
-        if abs(rate - key) <= resolution:
+        if abs(rate - key) <= frequency_resolution:
             return key
     distinct_rates.append(rate)
     return rate
