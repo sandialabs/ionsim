@@ -7,14 +7,14 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
-from ionsim.custom_math import trapz_for_matrix
-from ionsim.custom_types import Vector
+from ionsim.custom_types import Matrix, Vector
 from ionsim.ionsim_error import IonSimError
 
 import numpy as np
+from scipy.sparse import issparse
 from dataclasses import dataclass
 from functools import wraps
-from typing import Callable
+from typing import Any, Callable
 import inspect
 
 def _gaussian(x: float, standard_deviation: float, mean: float = 0):
@@ -59,6 +59,44 @@ class Noise:
             return _PROBABILITY_DENSITY_FUNCTIONS[pdf_name](x, **pdf_parameters)
         return cls(parameter_name, pdf, domain_arguments)
 
+    def quadrature_weights(self) -> np.ndarray:
+        """ Weights w_k such that sum_k w_k f(x_k) is the trapezoid-rule estimate of the integral of p(x) f(x) over the
+                domain arguments x_k, where p is the probability density function.
+
+            The weights are not renormalized, so they sum to the trapezoid estimate of the probability inside the domain.
+        """
+        domain_arguments = np.asarray(self.domain_arguments, dtype=float)
+        if domain_arguments.ndim != 1 or len(domain_arguments) < 2:
+            raise IonSimError(f'Noise needs at least two domain arguments to average over, got {self.domain_arguments}.')
+        spacings = np.diff(domain_arguments)
+        if np.any(spacings <= 0):
+            raise IonSimError('The domain arguments of the noise must be strictly increasing.')
+        weights = np.zeros(len(domain_arguments))
+        weights[:-1] += spacings / 2
+        weights[1:] += spacings / 2
+        return weights * np.array([self.probability_density_function(x) for x in domain_arguments])
+
+    def average_matrix_function(self, matrix_function: Callable[[float], Matrix]) -> np.ndarray:
+        """ Average matrix_function(delta) over the noise, sum_k w_k matrix_function(x_k), with the quadrature_weights.
+
+            Only a running sum and the current evaluation are held in memory, rather than one matrix per domain argument.
+            Domain arguments with zero weight are not evaluated. Returns a dense complex array.
+        """
+        average = None
+        for delta, weight in zip(self.domain_arguments, self.quadrature_weights()):
+            if weight == 0:
+                continue
+            value: Any = matrix_function(delta)  # dense or scipy.sparse
+            if issparse(value):
+                value = value.toarray()
+            if average is None:
+                average = np.array(weight * value, dtype=complex)
+            else:
+                average += weight * value
+        if average is None:
+            raise IonSimError('The probability density function of the noise is zero at every domain argument.')
+        return average
+
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""
 
@@ -80,7 +118,5 @@ class Noise:
                 bound.arguments[self.parameter_name] = noisy_value
                 return matrix_function(*bound.args, **bound.kwargs)
 
-            ys = np.array([self.probability_density_function(darg) * call_noisy(darg)
-                           for darg in self.domain_arguments])
-            return trapz_for_matrix(ys, self.domain_arguments)
+            return self.average_matrix_function(call_noisy)
         return wrapper

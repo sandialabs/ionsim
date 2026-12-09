@@ -19,7 +19,6 @@ from functools import reduce, wraps
 import itertools
 from icecream import ic
 
-from ionsim.custom_math import trapz_for_matrix
 from ionsim.custom_types import Vector, Matrix
 from ionsim.energy_level import EnergyLevel, EnergyEigenstate
 from ionsim.noise import Noise
@@ -364,28 +363,36 @@ class Circuit(Process):
         if deterministic: 
             process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
             return cls(gates[0].basis, process_matrix, gates)
-        # TODO: make circuit noise averaging more memory efficient 
-        pmats_list = []
 
+        # The noise is quasi-static and shared by the whole circuit: for each noise value, every gate with the noisy
+        # parameter is evaluated at its base value plus that same offset, the gates are composed, and the circuit is
+        # averaged over the noise. 
+        assert noise is not None  # the deterministic case above covers noise=None
+        bindings: list[tuple[Callable, inspect.BoundArguments, float] | None] = []
         for gate in gates:
             if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
-                sig = inspect.signature(gate.process_matrix_function)
-                bound = sig.bind(**gate.parameters)
+                bound = inspect.signature(gate.process_matrix_function).bind(**gate.parameters)
                 bound.apply_defaults()
-                base_value = bound.arguments[noise.parameter_name]
-                pmats = []
-                for darg in noise.domain_arguments:
-                    bound.arguments[noise.parameter_name] = base_value + darg
-                    pmats.append(gate.process_matrix_function(*bound.args, **bound.kwargs))
+                bindings.append((gate.process_matrix_function, bound, bound.arguments[noise.parameter_name]))
             else:
-                pmats = [gate.process_matrix for darg in noise.domain_arguments]
-            pmats_list.append(pmats)
-        new_pmats_list = [[pmats[i] for pmats in pmats_list] for i in range(len(pmats_list[0]))]
-        process_mats = [_combine_process_matrices(ps) for ps in new_pmats_list]
-        probs = [noise.probability_density_function(darg) for darg in noise.domain_arguments]
-        ys = np.array([p * chi for p, chi in zip(probs, process_mats)])
-        process_matrix = trapz_for_matrix(ys, noise.domain_arguments) 
-        return cls(gates[0].basis, process_matrix, gates)
+                bindings.append(None)
+
+        def circuit_process_matrix(delta: float) -> Matrix:
+            """The circuit's process matrix with the noisy parameter of each noisy gate offset by delta."""
+            process_matrix: Matrix | None = None
+            for gate, binding in zip(gates, bindings):
+                if binding is None:
+                    gate_process_matrix = gate.process_matrix
+                else:
+                    process_matrix_function, bound, base_value = binding
+                    bound.arguments[noise.parameter_name] = base_value + delta
+                    gate_process_matrix = process_matrix_function(*bound.args, **bound.kwargs)
+                # Gates are in chronological order, so later gates act on the left
+                process_matrix = gate_process_matrix if process_matrix is None else gate_process_matrix @ process_matrix
+            assert process_matrix is not None  # gates is not empty
+            return process_matrix
+
+        return cls(gates[0].basis, noise.average_matrix_function(circuit_process_matrix), gates)
 
     def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
         """ Computes a probability of observing an outcome when applying the circuit to a state. 

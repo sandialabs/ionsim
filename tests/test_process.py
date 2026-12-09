@@ -7,6 +7,7 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -23,6 +24,7 @@ from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim.state import State 
 from ionsim.testing import assert_array_close
+from ionsim.custom_math import trapz_for_matrix
 
 class TestProcess(unittest.TestCase):
 
@@ -114,6 +116,46 @@ class TestProcess(unittest.TestCase):
 
         outcome_probability = ramsey.predict_outcome_probabilities(initial_state, [outcome_operator]) 
         self.assertAlmostEqual(outcome_probability[0], 0.9530090510307307, places = 10)
+
+    def test_circuit_noise_is_shared_by_gates(self):
+        """Circuit noise offsets every noisy gate by the same value, then averages the composed circuit
+        (the trapezoid rule over products of gates evaluated at the same offset). Gates without the parameter are fixed."""
+        gates = [
+            Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0.3, 'theta': np.pi/2}, [self.spin_a]),
+            Gate.from_unitary(self.basis, Unitary.sqrtX, [self.spin_b]),
+            Gate.from_unitary_function(self.basis, Unitary.MS, {'phi': 0., 'theta': np.pi/2}, [self.spin_b, self.spin_a]),
+        ]
+        noise = self.theta_noise
+        circuit = Circuit.from_gates(gates, noise)
+
+        def product(x):
+            process_matrix = np.eye(16, dtype=complex)
+            for gate in gates:
+                if gate.process_matrix_function is None:
+                    process_matrix = gate.process_matrix @ process_matrix
+                else:
+                    parameters = {**gate.parameters, 'theta': gate.parameters['theta'] + x}
+                    process_matrix = gate.process_matrix_function(**parameters) @ process_matrix
+            return process_matrix
+        xs = noise.domain_arguments
+        expected = trapz_for_matrix(np.array([noise.probability_density_function(x) * product(x) for x in xs]), xs)
+        assert_array_close(circuit.process_matrix, expected)
+
+    def test_circuit_noise_memory(self):
+        """Averaging a noisy circuit holds a few process matrices at a time, not one per gate per domain argument."""
+        spins = [AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+                 for _ in range(4)]
+        basis = StandardBasis(spins)
+        gates = [Gate.from_unitary_function(basis, Unitary.R, {'phi': 0.1*k, 'theta': np.pi/2}, [spins[k % 4]])
+                 for k in range(10)]
+        matrix_size = gates[0].process_matrix.nbytes
+        tracemalloc.start()
+        try:
+            Circuit.from_gates(gates, self.theta_noise)  # 10 noisy gates x 21 domain arguments
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 10 * matrix_size)
 
     def test_pauli_transfer_matrix_computations(self):
         noisy_gate = self.noisy_phi_gate
