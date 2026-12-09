@@ -249,12 +249,15 @@ class TestLambdaSystem(unittest.TestCase):
         self.assertIs(effective_model.full_dissipator, D)
         # numerical frequency resolution: config.RELATIVE_FREQUENCY_RESOLUTION times the largest (optical, ~5e15 rad/s) frequency
         self.assertTrue(1. < effective_model.frequency_resolution < 1e3, effective_model.frequency_resolution)
-        for name in ('effective_hamiltonian', 'effective_dissipator', 'light_shifts', 'full_hamiltonian', 'full_dissipator',
-                     'frequency_resolution'):
+        for name in ('effective_hamiltonian', 'effective_dissipator', 'effective_lindbladian', 'light_shifts', 'full_hamiltonian',
+                     'full_dissipator', 'frequency_resolution'):
             with self.assertRaises(AttributeError):
                 setattr(effective_model, name, None)
         with self.assertRaises(ValueError):
             effective_model.dropped_counter_rotating_scattering_rates[0] = 0.
+        # the effective Lindbladian pairs the effective Hamiltonian and dissipator; without a dissipator, the Hamiltonian alone
+        self.assertIs(effective_model.effective_lindbladian.hamiltonian, effective_model.effective_hamiltonian)
+        self.assertIs(effective_model.effective_lindbladian.dissipator, effective_model.effective_dissipator)
         # light_shifts is the light-shift operator of the effective Hamiltonian, on the reduced basis
         self.assertTrue(any(operator is effective_model.light_shifts
                             for operator in effective_model.effective_hamiltonian.energy_shift_operators))
@@ -262,6 +265,8 @@ class TestLambdaSystem(unittest.TestCase):
                             for shift in effective_model.light_shifts.elements))
         no_dissipator = AdiabaticEliminator(H, [self.e])
         self.assertIsNone(no_dissipator.effective_dissipator)
+        self.assertIsNone(no_dissipator.effective_lindbladian.dissipator)
+        self.assertIs(no_dissipator.effective_lindbladian.hamiltonian, no_dissipator.effective_hamiltonian)
         dropped = no_dissipator.dropped_counter_rotating_scattering_rates
         self.assertEqual((dropped.shape, dropped.flags.writeable), ((2,), False))
         np.testing.assert_array_equal(dropped, np.zeros(2))
@@ -297,6 +302,9 @@ class TestLambdaSystem(unittest.TestCase):
             AdiabaticEliminator(H, [self.e], D.lindblad_operators)
         with self.assertRaisesRegex(IonSimError, 'full_hamiltonian must be a Hamiltonian'):
             AdiabaticEliminator(D, [self.e])
+        sparse_H = Hamiltonian(self.basis, H.operators, self.frame, sparse=True)  # the dissipator is dense
+        with self.assertRaisesRegex(IonSimError, 'same setting for sparse'):
+            AdiabaticEliminator(sparse_H, [self.e], D)
         dephasing = Dissipator(self.basis, [EnergyShiftOperator.from_vector(self.basis, [0., 0., np.sqrt(1e6)])], self.frame)
         with self.assertRaisesRegex(NotImplementedError, 'Dephasing of the eliminated state'):
             AdiabaticEliminator(H, [self.e], dephasing)
@@ -349,7 +357,7 @@ class TestFullVersusEffective(unittest.TestCase):
 
         rho0_vector = basis.compute_supervector_from_density_matrix(rho0)
         full_dynamics = [basis.compute_density_matrix_from_supervector(expm(L * t) @ rho0_vector) for t in times]
-        effective_dynamics = evolve(Lindbladian(effective_model.effective_hamiltonian, effective_model.effective_dissipator), rho0[:2, :2], times)
+        effective_dynamics = evolve(effective_model.effective_lindbladian, rho0[:2, :2], times)
         kept = [basis.states.index(state) for state in effective_model.kept_states]
         self.assertEqual(kept, [0, 1])
         # the dynamics are nontrivial: population transfer and decoherence

@@ -119,9 +119,8 @@ class AdiabaticEliminator:
         (self._effective_dissipator, self._scattering_matrices_by_frequency, self._dropped_counter_rotating_scattering_rates,
          self._max_secular_ratio) = self._build_effective_dissipator(full_dissipator, lindblad_channels, 
                                                                     unchanged_lindblad, couplings_with_denominators)
-
         # 9. Build effective Lindbladian 
-        #self._effective_lindbladian = Lindbladian(self._effective_hamiltonian, self._effective_dissipator)
+        self._effective_lindbladian = Lindbladian(self._effective_hamiltonian, self._effective_dissipator)
 
 
     ### Full model and frequency resolution
@@ -154,10 +153,9 @@ class AdiabaticEliminator:
             dissipator input. """
         return self._effective_dissipator
 
-    @cached_property
+    @property
     def effective_lindbladian(self) -> Lindbladian:
-        """ Effective Dissipator on reduced_basis (scattering plus any decay among kept states), or None without a
-            dissipator input. """
+        """ Lindbladian(effective_hamiltonian, effective_dissipator): generator for the effective master equation on reduced_basis. """
         return self._effective_lindbladian
 
     @property
