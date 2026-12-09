@@ -125,17 +125,19 @@ class TestLambdaSystem(unittest.TestCase):
         beat = TPI * 5e6                                                        # epsilon ~ 0.04
         H_fast = self.two_tone_hamiltonian(beat)
         averaged = AdiabaticEliminator(H_fast, [self.e])
-        self.assertEqual(averaged.kept_oscillating_shifts, [])
-        self.assertEqual(len(averaged.time_averaged_oscillating_shifts), 1)
-        state, amplitude, rate, epsilon = averaged.time_averaged_oscillating_shifts[0]
+        self.assertEqual(averaged.modulated_shifts, [])
+        self.assertEqual(len(averaged.averaged_out_shifts), 1)
+        shift = averaged.averaged_out_shifts[0]
+        amplitude, rate, epsilon = shift['amplitude'], shift['rate'], shift['epsilon']
+        self.assertIs(shift['state'], averaged.reduced_basis.states[0])
         self.assertAlmostEqual(rate / beat, 1., places=6)  # rates are differences of optical frequencies
         self.assertAlmostEqual(epsilon, 2. * abs(amplitude) / rate, places=12)
         self.assertLess(epsilon, 0.1)
         # and it is the beat between the two drives, |O1|^2/(4 Delta) e^{-i beat t} + c.c. (for beat << Delta)
         self.assertAlmostEqual(abs(amplitude) / (abs(self.Omega1)**2 / (4. * self.Delta)), 1., delta=2. * beat / self.Delta)
         kept = AdiabaticEliminator(H_fast, [self.e], time_average_oscillating_shifts=False)
-        self.assertEqual(kept.time_averaged_oscillating_shifts, [])
-        self.assertEqual(len(kept.kept_oscillating_shifts), 1)
+        self.assertEqual(kept.averaged_out_shifts, [])
+        self.assertEqual(len(kept.modulated_shifts), 1)
         for t in (0., 3.3e-8, 1.1e-7):
             diag_averaged = np.real(np.asarray(averaged.effective_hamiltonian.get_matrix(t))[0, 0])
             diag_kept = np.real(np.asarray(kept.effective_hamiltonian.get_matrix(t))[0, 0])
@@ -143,11 +145,11 @@ class TestLambdaSystem(unittest.TestCase):
 
         H_slow = self.two_tone_hamiltonian(TPI * 1e6)                           # epsilon ~ 0.2
         slow = AdiabaticEliminator(H_slow, [self.e])
-        self.assertEqual(slow.time_averaged_oscillating_shifts, [])
-        self.assertEqual(len(slow.kept_oscillating_shifts), 1)
-        self.assertGreater(slow.kept_oscillating_shifts[0][3], 0.1)
+        self.assertEqual(slow.averaged_out_shifts, [])
+        self.assertEqual(len(slow.modulated_shifts), 1)
+        self.assertGreater(slow.modulated_shifts[0]['epsilon'], 0.1)
         loose = AdiabaticEliminator(H_slow, [self.e], validity_threshold=0.5)
-        self.assertEqual(len(loose.time_averaged_oscillating_shifts), 1)
+        self.assertEqual(len(loose.averaged_out_shifts), 1)
         with self.assertWarnsRegex(UserWarning, 'time-averaged oscillating shift'):
             AdiabaticEliminator(H_slow, [self.e], time_average_oscillating_shifts=True)
         with self.assertRaises(IonSimError):
@@ -163,7 +165,7 @@ class TestLambdaSystem(unittest.TestCase):
         cut = AdiabaticEliminator(H, [self.e], rwa_rate_cutoff=TPI * 1e9)
         self.assertEqual(full.dropped_fast_terms, [])
         splitting = self.E[1] - self.E[0]
-        fast_rates = sorted(abs(rate) for *_, rate in cut.dropped_fast_terms)
+        fast_rates = sorted(abs(term['rate']) for term in cut.dropped_fast_terms)
         self.assertGreater(len(fast_rates), 0)
         for rate in fast_rates:
             self.assertTrue(abs(rate / splitting - 1.) < 0.01 or abs(rate / (2. * splitting) - 1.) < 0.01, rate / splitting)
@@ -227,8 +229,14 @@ class TestLambdaSystem(unittest.TestCase):
                      'frequency_resolution'):
             with self.assertRaises(AttributeError):
                 setattr(effective_model, name, None)
-        with self.assertRaises(ValueError):
-            effective_model.light_shifts[0] = 0.
+        for name in ('light_shifts', 'dropped_counter_rotating_scattering_rates'):
+            with self.assertRaises(ValueError):
+                getattr(effective_model, name)[0] = 0.
+        no_dissipator = AdiabaticEliminator(H, [self.e])
+        self.assertIsNone(no_dissipator.effective_dissipator)
+        dropped = no_dissipator.dropped_counter_rotating_scattering_rates
+        self.assertEqual((dropped.shape, dropped.flags.writeable), ((2,), False))
+        np.testing.assert_array_equal(dropped, np.zeros(2))
 
         # Decay rate of |e> in the dissipator: the partial rate into the basis states, sum_L |<g|L|e>|^2 (not 1 / lifetime).
         Gamma = sum(np.sum(np.abs(np.asarray(L.get_matrix(0.))[:, 2])**2) for L in D.lindblad_operators)
@@ -397,8 +405,11 @@ class TestYb355(unittest.TestCase):
         # scattering is unchanged (rotating-wave level); the dropped counter-rotating paths are a small incoherent rate
         for i in range(4):
             self.assertAlmostEqual(effective_model.scattering_rate_of_state(i) / rwa.scattering_rate_of_state(i), 1., places=10)
-        self.assertGreater(effective_model.dropped_counter_rotating_scattering_rate, 0.)
-        self.assertLess(effective_model.dropped_counter_rotating_scattering_rate, 1e-2 * sum(rwa.scattering_rate_of_state(i) for i in range(4)))
+        dropped = effective_model.dropped_counter_rotating_scattering_rates
+        np.testing.assert_array_equal(rwa.dropped_counter_rotating_scattering_rates, np.zeros(4))
+        for i in range(4):
+            self.assertGreater(dropped[i], 0.)
+            self.assertLess(dropped[i], 1e-2 * rwa.scattering_rate_of_state(i))
 
 
 if __name__ == '__main__':
