@@ -17,7 +17,8 @@ import numpy as np
 from ionsim.basis import StandardBasis
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.energy_level import EnergyEigenstate, EnergyLevel
-from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, GeneralOperator, Operator
+from ionsim.operators import Coupling, CouplingOperator, EnergyShift, EnergyShiftOperator, Operator
+from ionsim.multi_operator import MultiOperator
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
@@ -591,7 +592,8 @@ class AdiabaticEliminator:
                 if np.max(np.abs(matrix)) < SMALLEST_ENERGY_SCALE:
                     continue
                 groups.append((np.linalg.norm(matrix, 2), nu))
-                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, resolution))
+                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, resolution,
+                                                            dissipator.sparse))
             for i, (norm_i, nu_i) in enumerate(groups):
                 for norm_j, nu_j in groups[i + 1:]:
                     max_secular_ratio = max(max_secular_ratio, norm_i * norm_j / abs(nu_i - nu_j))
@@ -599,6 +601,8 @@ class AdiabaticEliminator:
             warnings.warn(f"Adiabatic elimination: scattering operators at different photon frequencies are kept separate "
                           f"(secular approximation) although ||L_i|| ||L_j|| / |nu_i - nu_j| = {max_secular_ratio:.3g} "
                           f"exceeds validity_threshold {validity_threshold}.", stacklevel=3)
+
+        # Build effective dissipator if dissipation processes are present 
         effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame_energies, dissipator.sparse)
                                 if lindblad_operators else None)
         dropped_rates.flags.writeable = False
@@ -624,14 +628,16 @@ def _matrix_from_entries(entries: dict, size: int) -> Matrix:
     return matrix
 
 def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, reduced_frame_energies: list[float],
-                       resolution: float) -> GeneralOperator:
+                       resolution: float, sparse: bool) -> MultiOperator:
     """ One Lindblad operator from the merged elements {(row, column): [amplitude, total rate R]} of one photon-frequency
         group nu. The overall phase e^{-i nu t} drops out of the master equation, so each element keeps the time dependence
-        e^{-i (R - nu) t} relative to it (in the frame). Diagonal elements are static energy-shift elements; off-diagonal
-        elements are couplings with the bare rate that the Dissipator's frame shift turns into R - nu. A GeneralOperator
-        is used because the couplings need not share one bare rate. """
+        e^{-i (R - nu) t} relative to it (in the frame). Diagonal elements are static energy shifts; off-diagonal elements
+        are couplings with the bare rate that the frame shift turns into R - nu. The bare rate depends on the pair of states
+        (for example +/- the splitting of two ground states that scatter into each other at the same nu), and a
+        CouplingOperator has one rate, so the Lindblad operator is a MultiOperator of one CouplingOperator per bare rate
+        (equal within resolution share one, see _rate_as_key) and one EnergyShiftOperator for the diagonal. """
     states = reduced_basis.states
-    elements = []
+    energy_shifts, couplings_by_bare_rate, distinct_bare_rates = [], {}, []
     for (row, column), (amplitude, rate) in entries.items():
         if abs(amplitude) < SMALLEST_ENERGY_SCALE:
             continue
@@ -640,12 +646,16 @@ def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, r
             if abs(relative_rate) > resolution:
                 raise IonSimError(f"Diagonal Lindblad element of {states[row].name} oscillates relative to its photon frequency "
                                   f"({relative_rate} rad/s).")
-            elements.append(EnergyShift(row_state=states[row], column_state=states[row], strength=complex(amplitude)))
+            energy_shifts.append(EnergyShift(row_state=states[row], column_state=states[row], strength=complex(amplitude)))
         else:
-            bare = relative_rate - (reduced_frame_energies[row] - reduced_frame_energies[column])
-            elements.append(Coupling(row_state=states[row], column_state=states[column], strength=complex(amplitude),
-                                     oscillation_rate=bare))
-    return GeneralOperator(reduced_basis, elements)
+            bare_rate = _rate_as_key(relative_rate - (reduced_frame_energies[row] - reduced_frame_energies[column]),
+                                  distinct_bare_rates, resolution)
+            couplings_by_bare_rate.setdefault(bare_rate, []).append(Coupling(row_state=states[row], column_state=states[column], strength=complex(amplitude), oscillation_rate=bare_rate))
+    operators = [CouplingOperator(reduced_basis, couplings) for couplings in couplings_by_bare_rate.values()]
+    if energy_shifts:
+        operators.insert(0, EnergyShiftOperator(reduced_basis, energy_shifts))
+    return MultiOperator(reduced_basis, operators, reduced_frame_energies, sparse)
+
 
 def _cosine(rate: float, phase: float):
     """ cos(rate t - phase), so that 2|a| cos(rate t - arg a) = a e^{-i rate t} + c.c. """

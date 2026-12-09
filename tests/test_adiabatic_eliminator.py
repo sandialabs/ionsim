@@ -220,6 +220,25 @@ class TestLambdaSystem(unittest.TestCase):
             unresolved = AdiabaticEliminator(self.two_tone_hamiltonian(TPI * 1e3), [self.e], D)
         self.assertGreater(unresolved.max_secular_ratio, 0.1)
 
+    def test_raman_paths_at_one_photon_frequency(self):
+        """ Two Raman paths emitting at one photon frequency share a Lindblad operator although their couplings have
+            different bare rates (+/- the clock splitting): laser 1 drives g0 -> e -> g1 and laser 2, 2 x splitting below
+            it, drives g1 -> e -> g0. In the interaction frame every element is static, so that operator is the group's
+            scattering matrix at all times. """
+        omega_b = self.omega1 - 2. * (self.E[1] - self.E[0])  # about 11.6 GHz below g1 -> e
+        H = Hamiltonian(self.basis, [self.coupling_operator(0, self.Omega1, self.omega1),
+                                     self.coupling_operator(1, self.Omega2, omega_b)], self.frame)
+        effective_model = AdiabaticEliminator(H, [self.e], self.dissipator(self.frame))
+        raman = [(matrix, nu) for matrix, nu in effective_model.scattering_matrices_by_frequency
+                 if abs(matrix[0, 1]) > 0. and abs(matrix[1, 0]) > 0.]
+        self.assertEqual(len(raman), 1)
+        matrix, nu = raman[0]
+        operator = next(L for L in effective_model.effective_dissipator.lindblad_operators
+                        if np.allclose(L.get_matrix(0.), matrix, rtol=1e-12, atol=0.))
+        for t in (0., 1.3e-11, 2.7e-7):  # rates are known to frequency_resolution, a phase error of up to resolution * t
+            atol = (1e-9 + 2. * effective_model.frequency_resolution * t) * np.abs(matrix).max()
+            np.testing.assert_allclose(operator.get_matrix(t), matrix, rtol=0., atol=atol)
+
     def test_interface(self):
         """ The full model is kept and results are read-only. Kept states are accepted as reduced-basis states, full-basis states
             or indices, e.g. for the differential light shift of the clock states,
