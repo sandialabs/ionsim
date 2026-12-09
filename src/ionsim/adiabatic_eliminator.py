@@ -554,15 +554,19 @@ class AdiabaticEliminator:
                 frame, since the rate carries the frame energies f_g - f_p instead of the transition energy E_p - E_g. """
             return rate - (rotating_frame_energies[g] - rotating_frame_energies[p]) + (state_energies[p] - state_energies[g])
 
-        distinct_photon_frequencies = []  # see _rate_as_key
+        distinct_photon_frequencies = []  
         max_secular_ratio = 0.
         scattering_matrices_by_frequency, lindblad_operators = [], []
+        # Sum over all dissipation channels, including couplings from eliminated space and kept space 
+            #L_eff(g, p)  = L(g, p) + sum_q sum_k lambda_gq v_k / D_k(p, q) e^{-i (r_gq + w_k) t}
+            # double sum represents two-photon scattering channels: p couples to q via coupling k, then q decays to g   
         for channel, unchanged in zip(lindblad_channels, unchanged_lindblad):
-            # This input operator's elements summed per photon frequency nu, {nu: {(reduced g, reduced p): [amplitude, total
-            # rate in the frame]}}: the scattering alone, and the scattering with the unchanged decay among kept states.
+            # Organize operators by associated frequency change of the dissipation, book-keeping scattering processes vs. others (dynamics in the kept space)
             scattering, all_elements = {}, {}
-            for g, q, decay_amplitude, rate in channel:                       # decay q -> g
-                for p, v, w, D in couplings_with_denominators.get(q, []):     # drive p -> q, <q|H|p> = v e^{-iwt}
+
+            # Sum over channels and unpack each channel from p --> q --> g via coupling k then decay 
+            for g, q, decay_amplitude, rate in channel:                       # decay from eliminated state q -> kept state g
+                for p, v, w, D in couplings_with_denominators.get(q, []):     # coupling from kept state p -> eliminated state q, <q|H|p> = v e^{-iwt}
                     scattering_amplitude = decay_amplitude * v / D
                     total_rate = rate + w
                     nu = photon_frequency(g, p, total_rate)
@@ -586,7 +590,8 @@ class AdiabaticEliminator:
                 if np.max(np.abs(matrix)) >= SMALLEST_ENERGY_SCALE:
                     matrix.flags.writeable = False
                     scattering_matrices_by_frequency.append((matrix, nu))
-            groups = []  # (norm, photon frequency) of this input operator's effective operators
+            # Set up dissipation groups: (norm, photon frequency) for the effective operators  
+            groups = []  
             for nu, entries in sorted(all_elements.items()):
                 matrix = _matrix_from_entries(entries, n_kept)
                 if np.max(np.abs(matrix)) < SMALLEST_ENERGY_SCALE:
@@ -594,6 +599,7 @@ class AdiabaticEliminator:
                 groups.append((np.linalg.norm(matrix, 2), nu))
                 lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, resolution,
                                                             dissipator.sparse))
+            # compute and then check max secular ratio to check approximation  
             for i, (norm_i, nu_i) in enumerate(groups):
                 for norm_j, nu_j in groups[i + 1:]:
                     max_secular_ratio = max(max_secular_ratio, norm_i * norm_j / abs(nu_i - nu_j))
