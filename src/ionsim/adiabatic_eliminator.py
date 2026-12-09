@@ -22,7 +22,7 @@ from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import SMALLEST_ENERGY_SCALE, RELATIVE_FREQUENCY_RESOLUTION
-from ionsim.custom_types import Matrix
+from ionsim.custom_types import Vector, Matrix
 
 
 class AdiabaticEliminator:
@@ -133,8 +133,8 @@ class AdiabaticEliminator:
 
     @property
     def frequency_resolution(self) -> float:
-        """ Frequency resolution (rad/s): frequencies (rates) closer than this are treated as equal, which absorbs the
-            floating-point error of rates built from optical-scale numbers. It is config.RELATIVE_FREQUENCY_RESOLUTION
+        """ Frequency resolution (rad/s): frequencies (rates) below this are treated as equal, which absorbs the
+            floating-point error of rates built from optical-scale frequencies. It is config.RELATIVE_FREQUENCY_RESOLUTION
             times the largest frequency of the problem. """
         return self._frequency_resolution
 
@@ -206,9 +206,9 @@ class AdiabaticEliminator:
         return self._dropped_counter_rotating_scattering_rate
 
     @property
-    def scattering_operators(self) -> list[tuple[np.ndarray, float]]:
-        """ Effective jump-operator matrices (read-only arrays) on the reduced basis, one per photon-frequency group of each
-            input Lindblad operator, each with the photon frequency of its group (rad/s). """
+    def scattering_operators(self) -> list[tuple[Matrix, float]]:
+        """ Effective jump-operator matrices (read-only arrays) on the reduced basis, grouped by photon-frequency [rad/s] of each
+            input Lindblad operator. """ 
         return list(self._scattering_operators)
 
     # ---- Scattering and light-shift queries ----
@@ -307,8 +307,8 @@ class AdiabaticEliminator:
         return sorted(kept, key=lambda i: reduced_index[i]), Q, reduced_basis
 
     def _compute_frequency_resolution(self, hamiltonian: Hamiltonian, dissipator: Dissipator | None) -> float:
-        """ See frequency_resolution; the largest frequency is that of the state and frame energies and of the rates of the
-            stored entries of the Hamiltonian and the Lindblad operators. """
+        """ See frequency_resolution; the largest frequency from the state, frame energies, and the rates of the
+                entries of the Hamiltonian and the Lindblad operators. """
         scales = [np.max(np.abs([state.energy for state in hamiltonian.basis.states])),
                   np.max(np.abs(hamiltonian.rotating_frame_energies)),
                   np.max(np.abs(hamiltonian.coo_entries.rates), initial=0.)]
@@ -350,7 +350,11 @@ class AdiabaticEliminator:
 
         # Elements between kept states, moved to the reduced basis. The Hamiltonian built from them adds the Hermitian
         # conjugates of the couplings as the input Hamiltonian does; oscillation rates are bare, so the frame does not enter.
+
+        # Table that maps state in full basis to state in reduced basis 
         reduced_state_of = {basis.states[p]: reduced_states[a] for p, a in self._full_to_reduced_basis_index_map.items()}
+
+        # Get the operators unchanged by the elimination procedure 
         unchanged_operators = []
         for operator in hamiltonian.coupling_operators + hamiltonian.energy_shift_operators:
             elements = [replace(element, row_state=reduced_state_of[element.row_state],
@@ -362,9 +366,8 @@ class AdiabaticEliminator:
                 unchanged_operators.append(replace(operator, basis=self._reduced_basis, elements=elements))
         return np.real(static_diagonal), unchanged_operators, couplings_to_Q
 
-    def _read_dissipator(self, dissipator: Dissipator | None) -> tuple[np.ndarray, list, list]:
-        """ Sort the dissipator's stored entries. Each Lindblad element decay_amplitude e^{-i rate t} |g><e| is the decay of
-            state e into state g at the partial rate |decay_amplitude|^2. Returns
+    def _read_dissipator(self, dissipator: Dissipator | None) -> tuple[Vector, list, list]:
+        """ Sort the dissipator's stored entries. For decay, each Lindblad: L = decay_amplitude e^{-i rate t} |g><e| 
                 gammas: decay rate of each full-basis state, diag(sum_L L^dagger L),
                 lindblad_channels: per Lindblad operator, list of (g, q, decay_amplitude, rate) for decays of eliminated
                     states q into kept states g,
@@ -380,6 +383,7 @@ class AdiabaticEliminator:
         basis = dissipator.basis
 
         decay_of_Q = np.zeros((len(Q), len(Q)), dtype=complex)  # sum_L L^dagger L on the eliminated block
+        # Find which Lindblad operators are in the P subspace vs. coupling P and Q spaces 
         for operator in dissipator.lindblad_operators:
             channel, unchanged = [], []
             for g, e, decay_amplitude, rate, mod_function in operator.stored_entries():
@@ -419,8 +423,9 @@ class AdiabaticEliminator:
         return gammas, lindblad_channels, unchanged_lindblad
 
     def _compute_denominators(self, couplings_to_Q: dict, energies: np.ndarray, gammas: np.ndarray) -> tuple[dict, float]:
-        """ The couplings to eliminated states with their denominators D (class docstring), {q: [(p, v, w, D)]}, and
-            max |v / D|. Raises for a resonant coupling and warns if max |v / D| exceeds validity_threshold. """
+        """ The couplings to eliminated states with their denominators D (second order perturbation theory, see class docstring): 
+                    D_k(p, q) = E_p - E_q + w_k + i Gamma_q / 2,
+             stored as {q: [(p, v, w, D)]}, and max |v / D|. Raises for a resonant coupling and warns if max |v / D| exceeds validity_threshold. """
         couplings_with_denominators, max_ratio = {}, 0.
         for q, terms in couplings_to_Q.items():
             couplings_with_denominators[q] = []
@@ -438,10 +443,9 @@ class AdiabaticEliminator:
         return couplings_with_denominators, float(max_ratio)
 
     def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator], couplings_with_denominators: dict) -> tuple:
-        """ H_eff (class docstring). Returns (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept
-            oscillating shifts, dropped fast terms). """
+        """ H_eff (class docstring). Returns (effective Hamiltonian, light shifts, time-averaged oscillating shifts, kept oscillating shifts, dropped fast terms). """
         reduced_basis, reduced_states = self._reduced_basis, self._reduced_basis.states
-        reduced_frame = [float(hamiltonian.rotating_frame_energies[p]) for p in self._P]
+        reduced_frame_energies = [float(hamiltonian.rotating_frame_energies[p]) for p in self._P]
         reduced_index, n_kept = self._full_to_reduced_basis_index_map, len(self._P)
         resolution = self._frequency_resolution
         validity_threshold, rwa_rate_cutoff = self._validity_threshold, self._rwa_rate_cutoff
@@ -459,27 +463,33 @@ class AdiabaticEliminator:
                     if row > column:
                         continue  # the conjugate (p_k, p_l) term is generated by the swapped pair
                     amplitude = 0.5 * np.conj(v_l) * v_k * (1. / D_k + 1. / np.conj(D_l))
-                    bare_rate = w_k - w_l - (reduced_frame[row] - reduced_frame[column])
+                    bare_rate = w_k - w_l - (reduced_frame_energies[row] - reduced_frame_energies[column])
                     key = (row, column, _rate_as_key(bare_rate, distinct_bare_rates, resolution))
                     second_order_terms[key] = second_order_terms.get(key, 0.) + amplitude
 
-        # Sort them into light shifts, oscillating shifts, couplings and dropped fast terms. For a diagonal term the bare
-        # rate is the rate in the frame.
+        # Sort them into light shifts (static diagonal terms), oscillating shifts (dynamic diagonal terms), couplings (off-diagonal terms) and dropped fast terms. 
+        #   For a diagonal term, the "bare" rate is the rate in the frame.
         light_shifts = np.zeros(n_kept)
         second_order_couplings = {}  # bare rate -> list of Coupling, one CouplingOperator each
         time_averaged_oscillating_shifts, kept_oscillating_shifts, dropped_fast_terms = [], [], []
         for (row, column, bare_rate), amplitude in second_order_terms.items():
             if abs(amplitude) < SMALLEST_ENERGY_SCALE:
                 continue
-            rate = bare_rate + reduced_frame[row] - reduced_frame[column]  # in the frame
+            rate = bare_rate + reduced_frame_energies[row] - reduced_frame_energies[column]  # in the frame
+            # Drop the term if the rate is above the rotating wave approximation (rwa) cutoff 
             if rwa_rate_cutoff is not None and abs(rate) > rwa_rate_cutoff:
                 if row != column or rate > 0.:  # report each diagonal c.c. pair once
                     dropped_fast_terms.append((reduced_states[row], reduced_states[column], amplitude, rate))
                 continue
+
+            # Build CouplingOperator 
             if row != column:
                 second_order_couplings.setdefault(bare_rate, []).append(Coupling(
                     row_state=reduced_states[row], column_state=reduced_states[column], strength=amplitude,
                     oscillation_rate=bare_rate))
+
+            # For light shifts, use static light shift if the rate is not resolved (same as zero rate) 
+            #   Dynamics light shifts are treated using time averaging or a modulation function  
             elif abs(rate) <= resolution:
                 light_shifts[row] += np.real(amplitude)
             elif rate > 0.:  # the term at -rate is its complex conjugate
@@ -495,6 +505,7 @@ class AdiabaticEliminator:
         light_shifts.flags.writeable = False
         for couplings in second_order_couplings.values():
             output_operators.append(CouplingOperator(reduced_basis, couplings))
+        # Build energy shift operator for light shifts 
         if np.any(np.abs(light_shifts) > SMALLEST_ENERGY_SCALE):
             output_operators.append(EnergyShiftOperator.from_vector(reduced_basis, light_shifts))
 
@@ -505,7 +516,8 @@ class AdiabaticEliminator:
                           f"validity_threshold {validity_threshold} (largest {worst[3]:.3g}, {worst[0].name} at "
                           f"w = {worst[2]:.4g} rad/s); time_average_oscillating_shifts=None or False keeps them.", stacklevel=3)
 
-        effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame, hamiltonian.sparse)
+        # Build and return effective Hamiltonian model  
+        effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame_energies, hamiltonian.sparse)
         return (effective_hamiltonian, light_shifts, time_averaged_oscillating_shifts, kept_oscillating_shifts,
                 dropped_fast_terms)
 
@@ -517,15 +529,15 @@ class AdiabaticEliminator:
         if dissipator is None:
             return None, [], 0., 0.
         reduced_basis, reduced_index, n_kept = self._reduced_basis, self._full_to_reduced_basis_index_map, len(self._P)
-        frame = np.asarray(dissipator.rotating_frame_energies, dtype=float)  # the Hamiltonian's (checked in __init__)
-        reduced_frame = [float(frame[p]) for p in self._P]
+        rotating_frame_energies = np.asarray(dissipator.rotating_frame_energies, dtype=float)  
+        reduced_frame_energies = [float(frame[p]) for p in self._P]
         resolution, validity_threshold = self._frequency_resolution, self._validity_threshold
         state_energies = np.array([state.energy for state in dissipator.basis.states])
 
         def photon_frequency(g: int, p: int, rate: float) -> float:
             """ Frequency of the photon emitted with the element |g><p| e^{-i rate t} (rate in the frame); independent of the
                 frame, since the rate carries the frame energies f_g - f_p instead of the transition energy E_p - E_g. """
-            return rate - (frame[g] - frame[p]) + (state_energies[p] - state_energies[g])
+            return rate - (rotating_frame_energies[g] - rotating_frame_energies[p]) + (state_energies[p] - state_energies[g])
 
         distinct_photon_frequencies = []  # see _rate_as_key
         dropped_rate, max_secular_ratio = 0., 0.
@@ -565,7 +577,7 @@ class AdiabaticEliminator:
                 if np.max(np.abs(matrix)) < SMALLEST_ENERGY_SCALE:
                     continue
                 groups.append((np.linalg.norm(matrix, 2), nu))
-                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame, resolution))
+                lindblad_operators.append(_lindblad_operator(reduced_basis, nu, entries, reduced_frame_energies, resolution))
             for i, (norm_i, nu_i) in enumerate(groups):
                 for norm_j, nu_j in groups[i + 1:]:
                     max_secular_ratio = max(max_secular_ratio, norm_i * norm_j / abs(nu_i - nu_j))
@@ -573,7 +585,7 @@ class AdiabaticEliminator:
             warnings.warn(f"Adiabatic elimination: scattering operators at different photon frequencies are kept separate "
                           f"(secular approximation) although ||L_i|| ||L_j|| / |nu_i - nu_j| = {max_secular_ratio:.3g} "
                           f"exceeds validity_threshold {validity_threshold}.", stacklevel=3)
-        effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame, dissipator.sparse)
+        effective_dissipator = (Dissipator(reduced_basis, lindblad_operators, reduced_frame_energies, dissipator.sparse)
                                 if lindblad_operators else None)
         return effective_dissipator, scattering_operators, float(dropped_rate), float(max_secular_ratio)
 
@@ -596,7 +608,7 @@ def _matrix_from_entries(entries: dict, size: int) -> Matrix:
         matrix[row, column] = amplitude
     return matrix
 
-def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, reduced_frame: list[float],
+def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, reduced_frame_energies: list[float],
                        resolution: float) -> GeneralOperator:
     """ One Lindblad operator from the merged elements {(row, column): [amplitude, total rate R]} of one photon-frequency
         group nu. The overall phase e^{-i nu t} drops out of the master equation, so each element keeps the time dependence
@@ -615,12 +627,12 @@ def _lindblad_operator(reduced_basis: StandardBasis, nu: float, entries: dict, r
                                   f"({relative_rate} rad/s).")
             elements.append(EnergyShift(row_state=states[row], column_state=states[row], strength=complex(amplitude)))
         else:
-            bare = relative_rate - (reduced_frame[row] - reduced_frame[column])
+            bare = relative_rate - (reduced_frame_energies[row] - reduced_frame_energies[column])
             elements.append(Coupling(row_state=states[row], column_state=states[column], strength=complex(amplitude),
                                      oscillation_rate=bare))
     return GeneralOperator(reduced_basis, elements)
 
-
+def _cosine(rate: float, phase: float):
     """ cos(rate t - phase), so that 2|a| cos(rate t - arg a) = a e^{-i rate t} + c.c. """
     def modulation(t: float) -> float:
         return np.cos(rate * t - phase)
