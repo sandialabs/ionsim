@@ -166,7 +166,7 @@ class AdiabaticEliminator:
         return [self._full_hamiltonian.basis.states[i] for i in self._Q]
 
     @property
-    def light_shifts(self) -> np.ndarray:
+    def light_shifts(self) -> Vector: 
         """ Static diagonal shift (rad/s) of each reduced state induced by the elimination (read-only array), i.e. the AC
             Stark shifts in the bare-state basis (not the eigenvalue shifts of resonantly coupled kept states). """
         return self._light_shifts
