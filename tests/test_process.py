@@ -7,6 +7,7 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
+import itertools
 import tracemalloc
 import unittest
 from unittest import mock
@@ -152,6 +153,50 @@ class TestProcess(unittest.TestCase):
         assert_array_close(trace @ Circuit.from_gates(gates, noise).process_matrix, trace)
         noisy_gate = Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0.3, 'theta': np.pi/2}, [self.spin_a], noise)
         assert_array_close(trace @ noisy_gate.process_matrix, trace)
+
+    def test_qubit_outcome_probabilities(self):
+        """Outcome probabilities equal those from computational-basis projectors, from |0...0> by default or from a given
+        (here mixed) initial state, with qubit 0 as the most significant bit."""
+        spins = [AtomicStructure.from_species(species='171Yb+', term_symbols=['S1/2'], level_names=['S1/2,0,0', 'S1/2,1,0'])
+                 for _ in range(3)]
+        basis = StandardBasis(spins)
+        rng = np.random.default_rng(0)
+        gates = [Gate.from_unitary(basis, Unitary.R(rng.uniform(0, 2*np.pi), rng.uniform(0, np.pi)), [spins[k % 3]])
+                 for k in range(5)]
+        gates += [Gate.from_unitary(basis, Unitary.CNOT, [spins[0], spins[2]]),
+                  Gate.from_unitary(basis, Unitary.MS(0.4, np.pi/2), [spins[2], spins[1]])]
+        circuit = Circuit.from_gates(gates)
+
+        projectors = [Pauli.projector_0, Pauli.projector_1]
+        outcome_operators = [EnergyShiftOperator.from_matrix(basis, np.kron(np.kron(projectors[b0], projectors[b1]), projectors[b2]))
+                             for b0, b1, b2 in itertools.product([0, 1], repeat=3)]  # qubit 0 is the left-most factor
+        mixed_state = State.from_density_matrix(basis, np.diag(rng.dirichlet(np.ones(8))).astype(complex))
+        for label, initial_state in [('default |000>', None), ('mixed', mixed_state)]:
+            with self.subTest(label):
+                reference_state = State.from_coefficients(basis, np.eye(8)[0]) if initial_state is None else initial_state
+                expected = circuit.predict_outcome_probabilities(reference_state, outcome_operators)
+                probabilities = circuit.compute_qubit_outcome_probabilities(initial_state)
+                assert_array_close(probabilities, expected)
+                self.assertEqual(probabilities.dtype, float)
+
+        # Readable check of the bit ordering, on a Gate (also a Process): X on qubit 0 gives |100>, outcome 4
+        assert_array_close(Gate.from_unitary(basis, Unitary.X, [spins[0]]).compute_qubit_outcome_probabilities(), np.eye(8)[4])
+
+    def test_basis_state_probabilities_and_errors(self):
+        """Basis-state probabilities work for any StandardBasis; the qubit version needs two-level degrees of freedom,
+        and both need a StandardBasis and an initial state in the process's basis."""
+        mixed_basis = StandardBasis([self.spin_a, self.spin_c])  # a qubit and a three-level atom
+        gate = Gate.from_unitary(mixed_basis, Unitary.X, [self.spin_a])
+        assert_array_close(gate.compute_basis_state_probabilities(), np.eye(6)[3])  # |0,0> -> |1,0>, index 1*3 + 0
+
+        other_basis = StandardBasis([self.spin_a, self.spin_b])
+        cases = [('three-level degree of freedom', gate, None),
+                 ('Pauli basis', self.Sx.convert_to_pauli_basis(), None),
+                 ('initial state in another basis', self.Sx, State.from_coefficients(other_basis, np.eye(4)[0]))]
+        for label, process, initial_state in cases:
+            with self.subTest(label):
+                with self.assertRaises(IonSimError):
+                    process.compute_qubit_outcome_probabilities(initial_state)
 
     def test_circuit_noise_memory(self):
         """Averaging a noisy circuit holds a few process matrices at a time, not one per gate per domain argument."""

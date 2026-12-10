@@ -43,6 +43,28 @@ class Process(ABC):
         """Compute the process fidelity with respect to a target process matrix T: Re Tr(T^dagger S)/d^2"""
         return np.vdot(target_process_matrix, self.process_matrix).real/len(self.process_matrix)
 
+    def compute_basis_state_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of finding the system in each state self.basis after applying the process to initial_state. 
+            Uses a default initial register state of all atoms in the |0> state if initial_state = None.
+
+            result[j] is the probability of basis.states[j] after the circuit acting on initial_state. 
+        """ 
+        if not isinstance(self.basis, StandardBasis):
+            raise IonSimError(f'Basis-state probabilities need a process in a StandardBasis, not a {type(self.basis).__name__}.')
+        if initial_state is None:
+            initial_state = State.from_coefficients(self.basis, np.eye(len(self.basis.vectors))[0])
+        elif initial_state.basis is not self.basis:
+            raise IonSimError('The initial state must be in the same basis as the process.')
+        final_state = initial_state.propagate_using_process_matrix(self.process_matrix)
+        return np.real(np.diag(final_state.density_matrix))
+
+    def compute_qubit_outcome_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of each computational-basis outcome of a register of qubits after applying the process.
+            Every degree of freedom of the (StandardBasis) basis must have two energy levels.  """ 
+        if not self.basis.is_qubit_basis:
+          raise IonSimError(f'Basis must be a qubit basis.') 
+        return self.compute_basis_state_probabilities(initial_state)
+
 @dataclass(frozen=True, eq=False)
 class Gate(Process):
     """A quantum gate represented in a basis of states."""
