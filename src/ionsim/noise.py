@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any, Callable
 import inspect
+from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def _gaussian(x: float, standard_deviation: float, mean: float = 0):
     """A normalized Gaussian function."""
