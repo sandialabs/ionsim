@@ -46,7 +46,7 @@ class QiskitIntegrationTester(unittest.TestCase):
         fidelity = ramsey.compute_process_fidelity(Gate.from_unitary(self.basis, Unitary.X, [self.spin_a]).process_matrix)
 
         # Compare
-        self.assertAlmostEqual(fidelity, 0.9306176541502548, places=14)
+        self.assertAlmostEqual(fidelity, 0.930617644191573, places=14)
 
     def test_user_gates(self):
         """Test that a user-provided function overrides the normal Unitary gate."""

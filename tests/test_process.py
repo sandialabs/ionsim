@@ -77,12 +77,12 @@ class TestProcess(unittest.TestCase):
     def test_noisy_phi_gate_process_fidelity(self):
         """Test the process fidelity of the noisy phi gate."""
         fidelity = self.noisy_phi_gate.compute_process_fidelity(self.Sx.process_matrix)
-        self.assertAlmostEqual(fidelity, 0.9535335189419549, places=14)
+        self.assertAlmostEqual(fidelity, 0.9535335138400007, places=14)
 
     def test_noisy_theta_gate_process_fidelity(self):
         """Test the process fidelity of the noisy theta gate."""
         fidelity = self.noisy_theta_gate.compute_process_fidelity(self.Sx.process_matrix)
-        self.assertAlmostEqual(fidelity, 0.9759249157026244, places=14)
+        self.assertAlmostEqual(fidelity, 0.9759249104808635, places=14)
 
     def test_extra_noisy_gate_process_fidelity(self):
         """Test the process fidelity of the extra noisy gate."""
@@ -90,7 +90,7 @@ class TestProcess(unittest.TestCase):
             self.basis, self.noisy_phi_gate.process_matrix_function, {'phi': 0, 'theta': np.pi/2}, self.theta_noise,
         )
         fidelity = extra_noisy_gate.compute_process_fidelity(self.Sx.process_matrix)
-        self.assertAlmostEqual(fidelity, 0.9306176541502549, places=14)
+        self.assertAlmostEqual(fidelity, 0.930617644191573, places=14)
 
     def test_gate_parameter_ordering(self):
         """Test removal of a bug where Gate creation depended on parameter ordering."""
@@ -108,18 +108,19 @@ class TestProcess(unittest.TestCase):
             self.theta_noise,
         )
         fidelity = ramsey.compute_process_fidelity(Gate.from_unitary(self.basis, Unitary.X, [self.spin_a]).process_matrix)
-        self.assertAlmostEqual(fidelity, 0.9306176541502548, places=14)
+        self.assertAlmostEqual(fidelity, 0.930617644191573, places=14)
 
         # Test computing outcome probabilities 
         outcome_operator = EnergyShiftOperator.from_matrix(self.basis, np.kron(Pauli.projector_1, Pauli.projector_0)) 
         initial_state = State.from_coefficients(self.basis, [1., 0., 0., 0.]) 
 
         outcome_probability = ramsey.predict_outcome_probabilities(initial_state, [outcome_operator]) 
-        self.assertAlmostEqual(outcome_probability[0], 0.9530090510307307, places = 10)
+        self.assertAlmostEqual(outcome_probability[0], 0.9530090408324354, places = 10)
 
     def test_circuit_noise_is_shared_by_gates(self):
         """Circuit noise offsets every noisy gate by the same value, then averages the composed circuit
-        (the trapezoid rule over products of gates evaluated at the same offset). Gates without the parameter are fixed."""
+        (the normalized trapezoid rule over products of gates evaluated at the same offset). Gates without the parameter
+        are fixed."""
         gates = [
             Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0.3, 'theta': np.pi/2}, [self.spin_a]),
             Gate.from_unitary(self.basis, Unitary.sqrtX, [self.spin_b]),
@@ -138,8 +139,19 @@ class TestProcess(unittest.TestCase):
                     process_matrix = gate.process_matrix_function(**parameters) @ process_matrix
             return process_matrix
         xs = noise.domain_arguments
-        expected = trapz_for_matrix(np.array([noise.probability_density_function(x) * product(x) for x in xs]), xs)
+        pdf = np.array([noise.probability_density_function(x) for x in xs])
+        expected = trapz_for_matrix(np.array([p * product(x) for p, x in zip(pdf, xs)]), xs) / np.trapezoid(pdf, xs)
         assert_array_close(circuit.process_matrix, expected)
+
+    def test_noisy_circuit_preserves_trace(self):
+        """Averaging unitary gates over noise on a truncated grid gives trace-preserving gates and circuits."""
+        gates = [Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0.3, 'theta': np.pi/2}, [self.spin_a]),
+                 Gate.from_unitary_function(self.basis, Unitary.MS, {'phi': 0., 'theta': np.pi/2}, [self.spin_a, self.spin_b])]
+        noise = Noise.from_named_pdf('theta', 'gaussian', {'standard_deviation': 0.05}, np.linspace(-0.15, 0.15, 31))
+        trace = np.eye(4).reshape(-1)  # vec(I): the trace of a column-stacked density matrix is trace @ vec(rho)
+        assert_array_close(trace @ Circuit.from_gates(gates, noise).process_matrix, trace)
+        noisy_gate = Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0.3, 'theta': np.pi/2}, [self.spin_a], noise)
+        assert_array_close(trace @ noisy_gate.process_matrix, trace)
 
     def test_circuit_noise_memory(self):
         """Averaging a noisy circuit holds a few process matrices at a time, not one per gate per domain argument."""
@@ -163,7 +175,7 @@ class TestProcess(unittest.TestCase):
         Sx_pauli = self.Sx.convert_to_pauli_basis()
 
         fidelity = noisy_gate_pauli.compute_process_fidelity(Sx_pauli.process_matrix)
-        self.assertAlmostEqual(fidelity, 0.9535335189419549, places=14)
+        self.assertAlmostEqual(fidelity, 0.9535335138400007, places=14)
 
     def test_Raman_gate(self):
         full_basis = StandardBasis([self.spin_c])

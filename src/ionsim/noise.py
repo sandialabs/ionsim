@@ -71,12 +71,12 @@ class Noise:
         weights = np.zeros(len(domain_arguments))
         weights[:-1] += spacings / 2
         weights[1:] += spacings / 2
-        # Normalize weights: 
+        weights *= np.array([self.probability_density_function(x) for x in domain_arguments])
+        # Normalize weights (after including the density, so that they sum to 1):
         total = weights.sum()
         if not total > 0:
             raise IonSimError('The probability density function of the noise is zero at every domain argument.')
-        weights /= total
-        return weights * np.array([self.probability_density_function(x) for x in domain_arguments])
+        return weights / total
 
     def average_matrix_function(self, matrix_function: Callable[[float], Matrix]) -> np.ndarray:
         """ Average matrix_function(delta) over the noise, sum_k w_k matrix_function(x_k), with the quadrature_weights w_k.
