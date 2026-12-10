@@ -74,7 +74,7 @@ class Noise:
         weights *= np.array([self.probability_density_function(x) for x in domain_arguments])
         # Normalize weights (after including the density, so that they sum to 1):
         total = weights.sum()
-        if not total > 0:
+        if not total > NUMERICAL_EQUIVALENCE_THRESHOLD:
             raise IonSimError('The probability density function of the noise is zero at every domain argument.')
         return weights / total
 
@@ -86,7 +86,7 @@ class Noise:
         """
         average = None
         for delta, weight in zip(self.domain_arguments, self.quadrature_weights()):
-            if weight == 0:
+            if np.abs(weight) < NUMERICAL_EQUIVALENCE_THRESHOLD:
                 continue
             value: Any = matrix_function(delta)  # dense or scipy.sparse
             if issparse(value):
