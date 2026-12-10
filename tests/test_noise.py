@@ -10,7 +10,6 @@
 import unittest
 
 import numpy as np
-from scipy.sparse import csr_matrix
 
 from ionsim.custom_math import trapz_for_matrix
 from ionsim.ionsim_error import IonSimError
@@ -73,49 +72,42 @@ class TestNoise(unittest.TestCase):
             with self.subTest(pdf=pdf_name, width=xs[-1] - xs[0]):
                 noise = Noise.from_named_pdf('z', pdf_name, pdf_parameters, xs)
                 self.assertAlmostEqual(noise.quadrature_weights().sum(), 1., places=14)
-                assert_array_close(noise.average_matrix_function(lambda x: np.eye(2)), np.eye(2))
+                assert_array_close(noise.average_function(lambda x: np.eye(2)), np.eye(2))
 
     def test_average_matches_trapz_for_matrix(self):
-        """The average equals the normalized trapezoid rule applied entrywise, and is a complex array."""
+        """The average equals the normalized trapezoid rule applied entrywise, and a real function gives a real array."""
         rng = np.random.default_rng(1)
         a, b = rng.normal(size=(3, 3)), rng.normal(size=(3, 3))
         def f(x):
             return a + x * b + x**2 * a @ b
         pdf = np.array([self.noise.probability_density_function(x) for x in self.dzs])
         expected = trapz_for_matrix(np.array([p * f(x) for p, x in zip(pdf, self.dzs)]), self.dzs)
-        average = self.noise.average_matrix_function(f)
+        average = self.noise.average_function(f)
         assert_array_close(average, expected / np.trapezoid(pdf, self.dzs))
-        self.assertEqual(average.dtype, complex)
+        self.assertEqual(average.dtype, float)
 
-    def test_average_skips_zero_weight_arguments(self):
-        """Domain arguments where the probability density is zero are not evaluated."""
-        noise = Noise.from_named_pdf('z', 'box', {'half_width': 1}, np.linspace(-3, 3, 13))
-        evaluated = []
-        def f(x):
-            evaluated.append(x)
-            return np.eye(2)
-        noise.average_matrix_function(f)
-        self.assertTrue(all(abs(x) <= 1 for x in evaluated))
-        self.assertEqual(len(evaluated), 5)
-
-    def test_average_sparse_input(self):
-        sparse_noise = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1}, np.linspace(-3, 3, 7))
-        average = sparse_noise.average_matrix_function(lambda x: csr_matrix(np.eye(2) * x**2))
-        self.assertIsInstance(average, np.ndarray)
-        assert_array_close(average, sparse_noise.average_matrix_function(lambda x: np.eye(2) * x**2))
+    def test_average_function_of_scalars(self):
+        """Scalar functions average to plain numbers: the variance and the characteristic function of a Gaussian."""
+        sigma = 0.2
+        noise = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': sigma}, np.linspace(-8*sigma, 8*sigma, 401))
+        variance = noise.average_function(lambda x: x**2)
+        self.assertIs(type(variance), float)
+        self.assertAlmostEqual(variance, sigma**2, places=8)
+        mean_phase = noise.average_function(lambda x: np.exp(1j * x))
+        self.assertIs(type(mean_phase), complex)
+        self.assertAlmostEqual(mean_phase, np.exp(-sigma**2 / 2), places=8)
 
     def test_errors(self):
+        # Grid checks are tested with custom_math.trapezoid_weights; here, that they reach users of Noise.
         cases = [
-            ('one domain argument', 'gaussian', {'standard_deviation': 1}, [0.]),
             ('decreasing domain arguments', 'gaussian', {'standard_deviation': 1}, [1., 0., -1.]),
-            ('repeated domain arguments', 'gaussian', {'standard_deviation': 1}, [-1., 0., 0., 1.]),
             ('zero density everywhere', 'box', {'half_width': 0.1}, [-1., 1.]),
         ]
         for label, pdf_name, pdf_parameters, xs in cases:
             with self.subTest(label):
                 noise = Noise.from_named_pdf('z', pdf_name, pdf_parameters, xs)
                 with self.assertRaises(IonSimError):
-                    noise.average_matrix_function(lambda x: np.eye(2))
+                    noise.average_function(lambda x: np.eye(2))
 
 if __name__ == '__main__':
     unittest.main()

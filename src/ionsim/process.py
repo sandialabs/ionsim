@@ -414,7 +414,9 @@ class Circuit(Process):
             assert process_matrix is not None  # gates is not empty
             return process_matrix
 
-        return cls(gates[0].basis, noise.average_matrix_function(circuit_process_matrix), gates)
+        process_matrix = noise.average_function(circuit_process_matrix)
+        assert isinstance(process_matrix, np.ndarray)  # averaging matrices gives a matrix
+        return cls(gates[0].basis, process_matrix, gates)
 
     def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
         """ Computes a probability of observing an outcome when applying the circuit to a state. 

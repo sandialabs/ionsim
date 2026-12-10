@@ -7,11 +7,12 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
+import tracemalloc
 import unittest
 import itertools
 import numpy as np
 from scipy.sparse import csr_matrix
-from ionsim.custom_math import slow_trapz_for_matrix, trapz_for_matrix, solve_time_evolution_equation
+from ionsim.custom_math import slow_trapz_for_matrix, trapz_for_matrix, solve_time_evolution_equation, trapezoid_weights, weighted_sum
 from ionsim.ionsim_error import IonSimError
 from ionsim.testing import assert_array_close
 
@@ -48,6 +49,88 @@ class TestCustomMath(unittest.TestCase):
             exp = slow_trapz_for_matrix(ys, self.xs)
             act = trapz_for_matrix(ys, self.xs)
             assert_array_close(act, exp)
+
+    def test_trapezoid_weights(self):
+        """On a non-uniform grid, sum_k w_k f(x_k) equals np.trapezoid; invalid grids raise."""
+        assert_array_close(trapezoid_weights([0., 1., 3.]), [0.5, 1.5, 1.])
+        xs = np.sort(np.random.default_rng(0).uniform(-3, 3, 30))
+        f = np.cos(xs) + xs**2
+        self.assertAlmostEqual(trapezoid_weights(xs) @ f, np.trapezoid(f, xs), places=13)
+        for label, xs in [('one point', [0.]), ('two-dimensional', [[0., 1.], [2., 3.]]),
+                          ('decreasing', [1., 0., -1.]), ('repeated', [-1., 0., 0., 1.])]:
+            with self.subTest(label):
+                with self.assertRaises(IonSimError):
+                    trapezoid_weights(xs)
+
+    def test_weighted_sum(self):
+        """With trapezoid weights, the weighted sum of a matrix function equals trapz_for_matrix of its values. The result is a
+        dense complex array, also for sparse evaluations."""
+        def f(x):
+            g = 1 / np.sqrt(2 * np.pi) * np.exp(-x**2 / 2)
+            return np.array([[0, g], [2 * g, (3j + 1) * g]])
+        weights = trapezoid_weights(self.xs)
+        result = weighted_sum(f, self.xs, weights)
+        assert_array_close(result, trapz_for_matrix(self.ys, self.xs))
+        self.assertEqual(result.dtype, complex)
+        sparse_result = weighted_sum(lambda x: csr_matrix(f(x)), self.xs, weights)
+        self.assertIsInstance(sparse_result, np.ndarray)
+        assert_array_close(sparse_result, result)
+
+    def test_weighted_sum_value_types(self):
+        """The result follows the values: plain numbers for scalars, arrays otherwise, real unless a value is complex."""
+        xs, weights = [0., 1., 2.], [0.25, 0.5, 0.25]
+        cases = [('real scalar', lambda x: x**2, float, 1.5),
+                 ('complex scalar', lambda x: 1j * x, complex, 1j),
+                 ('real vector', lambda x: np.array([1., x]), np.ndarray, [1., 1.]),
+                 ('real then complex matrix', lambda x: np.eye(2) * (1j if x == 2. else 1.), np.ndarray, np.eye(2) * (0.75 + 0.25j)),
+                # Values the in-place (BLAS) update does not take directly
+                ('Fortran-ordered matrix', lambda x: np.asfortranarray(np.array([[1., x], [0., 1.]])), np.ndarray, [[1., 1.], [0., 1.]]),
+                ('mixed float32 and float64', lambda x: np.array([1., x], dtype=np.float32 if x == 1. else np.float64), np.ndarray, [1., 1.])]
+        for label, f, result_type, expected in cases:
+            with self.subTest(label):
+                result = weighted_sum(f, xs, weights)
+                self.assertIs(type(result), result_type)  # plain float/complex for scalars, not NumPy scalars
+                assert_array_close(np.asarray(result), np.asarray(expected))
+                if result_type is np.ndarray:
+                    self.assertEqual(np.iscomplexobj(result), 'complex' in label)
+
+        # A function returning the same array every time (e.g. a cached matrix) does not have it modified by the sum
+        shared = np.eye(2)
+        assert_array_close(weighted_sum(lambda x: shared, xs, weights), np.eye(2))
+        assert_array_close(shared, np.eye(2))
+
+    def test_weighted_sum_memory(self):
+        """The running sum is updated in place and each evaluation is released before the next: at most the sum and one
+        evaluation are held, rather than also a temporary per step."""
+        base = np.random.default_rng(0).normal(size=(256, 256)) + 0j
+        def f(x):
+            return base * (1 + x)  # a new matrix per evaluation
+        tracemalloc.start()
+        try:
+            weighted_sum(f, np.linspace(-1, 1, 21), np.full(21, 1/21))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 2.5 * base.nbytes)
+
+    def test_weighted_sum_skips_zero_weights(self):
+        """Points whose weight is below the threshold (by default NUMERICAL_EQUIVALENCE_THRESHOLD) are not evaluated."""
+        evaluated = []
+        def f(x):
+            evaluated.append(x)
+            return np.eye(2)
+        xs, weights = [0., 1., 2., 3.], [0., 1e-15, 0.25, 0.75]
+        assert_array_close(weighted_sum(f, xs, weights), np.eye(2))
+        self.assertEqual(evaluated, [2., 3.])
+        evaluated.clear()
+        weighted_sum(f, xs, weights, zero_weight_threshold=0.)
+        self.assertEqual(evaluated, xs)
+
+    def test_weighted_sum_errors(self):
+        with self.assertRaises(IonSimError):
+            weighted_sum(lambda x: np.eye(2), [0., 1., 2.], [0.5, 0.5])  # different lengths
+        with self.assertRaises(IonSimError):
+            weighted_sum(lambda x: np.eye(2), [0., 1.], [0., 0.])        # nothing to sum
 
     def test_solver_tolerances(self):
         """Test that tolerances passed to solve_ivp and zvode reach the solver."""
