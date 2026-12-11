@@ -9,8 +9,10 @@
 
 import unittest
 from unittest import mock
+from dataclasses import replace
 
 import numpy as np
+from scipy.linalg import expm
 
 from ionsim.process import Gate, Circuit
 from ionsim.degree_of_freedom import AtomicStructure, MotionalMode
@@ -21,6 +23,7 @@ from ionsim.operators import EnergyShiftOperator, CouplingOperator, GeneralOpera
 from ionsim.hamiltonian import Hamiltonian
 from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
+from ionsim import config
 from ionsim.state import State 
 from ionsim.testing import assert_array_close
 
@@ -214,6 +217,14 @@ def _red_sideband_lindbladian(basis, coupled_spin, dephased_spin, mode, coupling
     return hamiltonian, Lindbladian(hamiltonian=hamiltonian, dissipator=dissipator)
 
 
+def _lindbladian_cap(states: int):
+    """ Set the largest basis for which Gate.from_lindbladian uses the matrix exponential; 0 makes it solve the master equation. """
+    return mock.patch.object(config, 'MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL', states)
+
+def _hamiltonian_cap(states: int):
+    """ Set the largest basis for which Gate.from_hamiltonian uses the matrix exponential; 0 makes it solve the Schrodinger equation. """
+    return mock.patch.object(config, 'MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL', states)
+
 class TestGateFromLindbladian(unittest.TestCase):
 
     def setUp(self):
@@ -228,17 +239,107 @@ class TestGateFromLindbladian(unittest.TestCase):
         self.rho_motion = 0.5 * np.diag([0.6, 0.3, 0.1, 0.]) + 0.5 * np.outer(psi, psi.conj())
 
     def test_matrix_exponential_paths_match_master_equation(self):
-        """Test both matrix-exponential paths agree with the master-equation path."""
+        """Test that both matrix-exponential paths agree with the master-equation path: the default for a small time-independent
+            Lindbladian, and lindbladian_commutes_at_later_times, which also applies when tracing out."""
         mode = MotionalMode.from_frequency(frequency=2*np.pi * 3e6, fock_dimension=2)  # small, since all 16 columns are solved
         basis = StandardBasis([self.spins[0], mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], mode, self.coupling_rate, self.decay_rate)
-        gate = Gate.from_lindbladian(basis, lindbladian, self.duration)
-        for option in ['lindbladian_time_independent', 'lindbladian_commutes_at_later_times']:
-            with self.subTest(option=option):
+        rho_motion = np.array([[0.7, 0.3j], [-0.3j, 0.3]])
+        tracing_out = {'dofs_to_trace_out': [mode], 'initial_density_matrices_for_dofs_to_trace_out': [rho_motion]}
+        integrated = {'lindbladian_commutes_at_later_times': True}
+        for traced, options in [({}, {}), ({}, integrated), (tracing_out, integrated)]:
+            with self.subTest(tracing_out=bool(traced), **options):
+                with _lindbladian_cap(0):
+                    gate = Gate.from_lindbladian(basis, lindbladian, self.duration, **traced)
                 with mock.patch.object(State, 'propagate_using_master_equation') as solve:
-                    fast_gate = Gate.from_lindbladian(basis, lindbladian, self.duration, **{option: True})
+                    fast_gate = Gate.from_lindbladian(basis, lindbladian, self.duration, **traced, **options)
                 solve.assert_not_called()
+                self.assertEqual(fast_gate.process_matrix.shape, gate.process_matrix.shape)
                 assert_array_close(fast_gate.process_matrix, gate.process_matrix, rtol=0, atol=1e-6)
+
+    def test_sparse_lindbladian(self):
+        """ Test that a sparse Lindbladian gives the gate of the dense one on every evolution, the default included. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, dense = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        H, D = dense.hamiltonian, dense.dissipator
+        sparse = Lindbladian(hamiltonian=Hamiltonian(basis, H.operators, H.rotating_frame_energies, sparse=True),
+                             dissipator=Dissipator(basis, D.operators, D.rotating_frame_energies, sparse=True))
+        with _lindbladian_cap(0):
+            reference = Gate.from_lindbladian(basis, dense, self.duration)
+        for label, cap, options in [('matrix exponential', config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL, {}), ('master equation', 0, {}),
+                                    ('integrated Lindbladian', 0, {'lindbladian_commutes_at_later_times': True})]:
+            with self.subTest(label), _lindbladian_cap(cap):
+                gate = Gate.from_lindbladian(basis, sparse, self.duration, **options)
+                assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+
+    def test_default_is_matrix_exponential_for_small_time_independent_gates(self):
+        """ For a time-independent Lindbladian on few states, the default gate is the matrix-exponential gate: it solves no ODE and
+            matches the master equation. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        self.assertTrue(lindbladian.is_time_independent)
+        with _lindbladian_cap(0):
+            master = Gate.from_lindbladian(basis, lindbladian, self.duration)
+        with mock.patch.object(State, 'propagate_using_master_equation') as solve:
+            default = Gate.from_lindbladian(basis, lindbladian, self.duration)
+        solve.assert_not_called()
+        assert_array_close(default.process_matrix, master.process_matrix, rtol=0, atol=1e-6)
+
+    def test_default_solves_master_equation_above_the_size_cap_or_when_tracing_out(self):
+        """ Above MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL states, or when a DoF is traced out, a time-independent Lindbladian is solved by
+            the master equation. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        tracing_out = {'dofs_to_trace_out': [self.mode], 'initial_density_matrices_for_dofs_to_trace_out': [self.rho_motion]}
+        for cap, options in [(4, {}), (config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL, tracing_out)]:
+            with self.subTest(cap=cap, tracing_out=bool(options)), _lindbladian_cap(cap):
+                with mock.patch.object(State, 'propagate_using_master_equation', autospec=True, side_effect=State.propagate_using_master_equation) as solve:
+                    Gate.from_lindbladian(basis, lindbladian, self.duration, **options)
+                self.assertGreater(solve.call_count, 0)
+
+    def test_time_dependent_lindbladian_solves_master_equation_by_default(self):
+        """ A modulated coupling makes the Lindbladian time dependent, so the gate is built by solving the master equation. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        modulated_operators = [replace(op, modulation_function=lambda t: 1. + 0.5 * np.cos(2 * np.pi * 1e4 * t)) for op in hamiltonian.operators]
+        modulated = Lindbladian(hamiltonian=Hamiltonian(basis, modulated_operators, hamiltonian.rotating_frame_energies, sparse=False),
+                                dissipator=lindbladian.dissipator)
+        self.assertFalse(modulated.is_time_independent)
+        with mock.patch.object(State, 'propagate_using_master_equation', autospec=True, side_effect=State.propagate_using_master_equation) as solve:
+            Gate.from_lindbladian(basis, modulated, self.duration)
+        self.assertGreater(solve.call_count, 0)
+
+    def test_from_hamiltonian_default_is_unitary_exponential_for_small_time_independent_hamiltonians(self):
+        """ Test that for a time-independent Hamiltonian on few states, the default gate comes from the unitary exponential: it solves no
+            ODE and matches the Schrodinger equation, with and without tracing out, for a dense and a sparse Hamiltonian. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        dense, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        sparse = Hamiltonian(basis, dense.operators, dense.rotating_frame_energies, sparse=True)
+        self.assertTrue(dense.is_time_independent)
+        tracing_out = {'dofs_to_trace_out': [self.mode], 'initial_wavefunctions_for_dofs_to_trace_out': [np.eye(4)[1]]}
+        for hamiltonian in [dense, sparse]:
+            for options in [{}, tracing_out]:
+                with self.subTest(sparse=hamiltonian is sparse, tracing_out=bool(options)):
+                    with _hamiltonian_cap(0):
+                        schrodinger = Gate.from_hamiltonian(basis, hamiltonian, self.duration, **options)
+                    with mock.patch.object(State, 'propagate_using_schrodinger_equation') as solve:
+                        default = Gate.from_hamiltonian(basis, hamiltonian, self.duration, **options)
+                    solve.assert_not_called()
+                    assert_array_close(default.process_matrix, schrodinger.process_matrix, rtol=0, atol=1e-6)
+
+    def test_from_hamiltonian_default_solves_schrodinger_equation_otherwise(self):
+        """ Test that the gate is built by solving the Schrodinger equation above MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL states or for
+            a time-dependent Hamiltonian. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        modulated = Hamiltonian(basis, [replace(op, modulation_function=lambda t: 1. + 0.5 * np.cos(2 * np.pi * 1e4 * t)) for op in hamiltonian.operators],
+                                hamiltonian.rotating_frame_energies, sparse=False)
+        self.assertFalse(modulated.is_time_independent)
+        for label, H, cap in [('above the cap', hamiltonian, 4), ('time dependent', modulated, config.MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL)]:
+            with self.subTest(label), _hamiltonian_cap(cap):
+                with mock.patch.object(State, 'propagate_using_schrodinger_equation', autospec=True, side_effect=State.propagate_using_schrodinger_equation) as solve:
+                    Gate.from_hamiltonian(basis, H, self.duration)
+                self.assertGreater(solve.call_count, 0)
 
     def test_projection_by_states_of_whole_levels_matches_levels(self):
         """ States that make up whole levels project onto the same product basis as those levels, on the master equation and on both
@@ -247,9 +348,11 @@ class TestGateFromLindbladian(unittest.TestCase):
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         top_level = self.mode.energy_levels[-1]
         states_to_project = [s for s in basis.states if top_level in s.components]
-        reference = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=[top_level], lindbladian_time_independent=False)
-        for options in [{'lindbladian_time_independent': False}, {'lindbladian_time_independent': True}, {'lindbladian_commutes_at_later_times': True}]:
-            with self.subTest(**options):
+        with _lindbladian_cap(0):
+            reference = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=[top_level])
+        for label, cap, options in [('master equation', 0, {}), ('matrix exponential', config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL, {}),
+                                    ('integrated Lindbladian', 0, {'lindbladian_commutes_at_later_times': True})]:
+            with self.subTest(label), _lindbladian_cap(cap):
                 gate = Gate.from_lindbladian(basis, lindbladian, self.duration, states_to_project=states_to_project, **options)
                 self.assertEqual(len(gate.basis.states), len(reference.basis.states))
                 assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
@@ -260,7 +363,7 @@ class TestGateFromLindbladian(unittest.TestCase):
         basis = StandardBasis([self.spins[0], self.mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         levels_to_project = [self.spins[0].energy_levels[1], self.mode.energy_levels[-1]]
-        gate = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=levels_to_project, lindbladian_time_independent=True)
+        gate = Gate.from_lindbladian(basis, lindbladian, self.duration, levels_to_project=levels_to_project)
         self.assertEqual(len(gate.basis.states), 3)
         self.assertEqual(gate.process_matrix.shape, (9, 9))
 
@@ -270,7 +373,31 @@ class TestGateFromLindbladian(unittest.TestCase):
         basis = StandardBasis([self.spins[0], self.mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         with self.assertRaises(IonSimError):
-            Gate.from_lindbladian(basis, lindbladian, self.duration, states_to_project=[basis.states[-1]], lindbladian_time_independent=True)
+            Gate.from_lindbladian(basis, lindbladian, self.duration, states_to_project=[basis.states[-1]])
+
+    def test_tracing_out_motion_matches_partial_trace(self):
+        """ The traced-out gate equals Tr_motion[ S(rho x rho_motion) ] with S = exp(L t), computed directly with numpy, for a mode in
+            the middle of the basis: the reduced basis keeps the order of the spins. Of the d^2 = 16 columns, only the d(d+1)/2 = 10
+            with j >= i are solved; the others are their adjoints. """
+        basis = StandardBasis([self.spins[0], self.mode, self.spins[1]])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[1], self.mode, self.coupling_rate, self.decay_rate)
+        full_process_matrix = expm(lindbladian.get_matrix(0) * self.duration)
+        reference = np.zeros((16, 16), dtype=complex)
+        for k in range(16):
+            spin_input = np.eye(16)[k].reshape(4, 4).T.reshape(2, 2, 2, 2)  # column-stacked convention; indices (a, b, a', b')
+            full_input = np.einsum('abcd,mn->ambcnd', spin_input, self.rho_motion).reshape(16, 16)
+            full_output = basis.compute_density_matrix_from_supervector(full_process_matrix @ basis.compute_supervector_from_density_matrix(full_input))
+            reference[:, k] = np.einsum('ambcmd->abcd', full_output.reshape(2, 4, 2, 2, 4, 2)).reshape(4, 4).T.flatten()
+
+        with mock.patch.object(State, 'propagate_using_master_equation', autospec=True, side_effect=State.propagate_using_master_equation) as solve:
+            gate = Gate.from_lindbladian(basis, lindbladian, self.duration, [self.mode], [self.rho_motion])
+        self.assertEqual(solve.call_count, 10)
+        self.assertEqual(len(gate.basis.degrees_of_freedom), 2)
+        for dof, spin in zip(gate.basis.degrees_of_freedom, self.spins):
+            self.assertIs(dof, spin)
+        assert_array_close(gate.process_matrix, reference, rtol=0, atol=1e-6)
+        self.assertGreater(np.abs(reference - np.eye(16)).max(), 0.1)  # the motion changes the spin dynamics
+        self.assertGreater(np.abs(reference.imag).max(), 0.01)  # complex, so a missing conjugate is detected
 
     def test_from_hamiltonian_density_matrix_is_mixture_of_its_eigenvectors(self):
         """Test that a traced-out density matrix sum_k p_k |u_k><u_k| gives sum_k p_k G(u_k), where G(u) is the gate for the initial
@@ -300,7 +427,7 @@ class TestGateFromLindbladian(unittest.TestCase):
     def test_tracing_out_errors(self):
         """Test that each inconsistent tracing-out input raises its own error."""
         basis = StandardBasis([self.spins[0], self.mode])
-        hamiltonian, _ = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        hamiltonian, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         non_hermitian = self.rho_motion + 0.1 * np.triu(np.ones((4, 4)), 1)  # eigh would read only its lower triangle
         for message, dofs, density_matrices in [
                 ('must be given', [self.mode], None),
@@ -310,6 +437,8 @@ class TestGateFromLindbladian(unittest.TestCase):
                 ('has shape', [self.mode], [self.rho_motion[:2, :2]]),
                 ('is not Hermitian', [self.mode], [non_hermitian])]:
             with self.subTest(message=message):
+                with self.assertRaisesRegex(IonSimError, message):
+                    Gate.from_lindbladian(basis, lindbladian, self.duration, dofs, density_matrices)
                 with self.assertRaisesRegex(IonSimError, message):
                     Gate.from_hamiltonian(basis, hamiltonian, self.duration, dofs, initial_density_matrices_for_dofs_to_trace_out=density_matrices)
         with self.assertRaisesRegex(IonSimError, 'not both'):

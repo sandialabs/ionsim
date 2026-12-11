@@ -55,6 +55,17 @@ class MultiOperator():
     def size(self):
         return len(self.basis.states)
 
+    @property
+    def is_time_independent(self) -> bool:
+        """ True when the operator does not depend on time. """
+        return self.is_time_independent_up_to_phase and np.allclose(self.coo_entries.rates, 0., rtol=0., atol=SMALLEST_ENERGY_SCALE)
+
+    @property
+    def is_time_independent_up_to_phase(self) -> bool:
+        """ True when the operator is a fixed matrix times one global phase exp(-1j rate t). """
+        rates = self.coo_entries.rates
+        return all(modulation is None for _, _, modulation in self.terms) and np.allclose(rates, rates[:1], rtol=0., atol=SMALLEST_ENERGY_SCALE)
+
     @cached_property
     def coupling_operators(self):
         """ Returns a list of all CouplingOperators in the operator list """
