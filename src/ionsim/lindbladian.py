@@ -76,7 +76,6 @@ class Dissipator:
         """ True when every Lindblad operator is time independent up to a global phase (which cancels in D(t) rho). """
         return all(lindblad_operator.is_time_independent_up_to_phase for lindblad_operator in self.lindblad_operators)
 
-
     @cached_property
     def lindblad_operators(self) -> list[MultiOperator]:
         """ The Lindblad operators as MultiOperator (composites): MultiOperator entries unchanged, each plain Operator wrapped as a

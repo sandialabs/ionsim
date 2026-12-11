@@ -166,11 +166,11 @@ class State:
 
     def propagate_using_unitary(self, unitary: Matrix):
         """
-            Propagate the state by applying a unitary to the wavefunction.
-            This builds and returns a new state in the same basis as the initial state.
+            Propagate the state by applying a unitary: U psi to the wavefunction, or U rho U^dagger to the density matrix of a state
+            without a wavefunction. This builds and returns a new state in the same basis as the initial state.
         """
         if self.wavefunction is None:
-            raise IonSimError('The state must have a well-defined wavefunction.')
+            return State.from_density_matrix(self.basis, unitary.dot(self.density_matrix).dot(unitary.conj().T))
         return State.from_wavefunction(self.basis, unitary.dot(self.wavefunction))
 
     def propagate_using_schrodinger_equation(self, hamiltonian: Hamiltonian, duration: float,
