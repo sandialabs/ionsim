@@ -19,7 +19,7 @@ from functools import reduce, wraps
 import itertools
 from icecream import ic
 
-from ionsim.custom_types import Vector, Matrix
+from ionsim.custom_types import Vector, Matrix, as_dense_matrix
 from ionsim.energy_level import EnergyLevel, EnergyEigenstate
 from ionsim.noise import Noise
 from ionsim.basis import DegreeOfFreedom, Basis, StandardBasis, PauliProductBasis
@@ -29,6 +29,7 @@ from ionsim.lindbladian import Lindbladian
 from ionsim.state import State
 from ionsim.operators import Operator
 from ionsim.ionsim_error import IonSimError
+from ionsim import config
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 
@@ -74,9 +75,9 @@ class Gate(Process):
     unitary: Matrix | None = None
 
     def __post_init__(self):
-        # Check that process_matrix_function(**parameter_args) == process_matrix 
+        # Check that process_matrix_function(**parameter_args) == process_matrix
         if self.process_matrix_function:
-            if not (self.process_matrix_function(**self.parameters) == self.process_matrix).all:
+            if not (self.process_matrix_function(**self.parameters) == self.process_matrix).all():
                 raise IonSimError(f"Error, process matrix function and process matrix attributes do not correspond.")
 
 
@@ -144,6 +145,8 @@ class Gate(Process):
             - For a gate on a reduced Hilbert space, we use the convention that first DOFS (e.g. motional) are traced out and then 
                 a further projection may occur. Therefore, the projection information should be included on the reduced Hilbert space 
                 after tracing out DOFs.  
+            - The gate is built from the unitary exp(-i H t) when Hamiltonian.is_time_independent holds and the basis has at most
+                config.MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL states, and by solving the Schrodinger equation otherwise.
         """ 
         if dofs_to_trace_out is not None:
             if initial_wavefunctions_for_dofs_to_trace_out is not None and initial_density_matrices_for_dofs_to_trace_out is not None:
@@ -158,6 +161,12 @@ class Gate(Process):
                     weights, vectors = np.linalg.eigh(density_matrix)
                     ensembles.append([(weight, vector) for weight, vector in zip(weights, vectors.T) if abs(weight) > NUMERICAL_EQUIVALENCE_THRESHOLD])
         projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices = _determine_projection_components(reduced_basis, states_to_project, levels_to_project, basis, dofs_to_trace_out)
+
+        # For a time-independent Hamiltonian, the full-space unitary propagator is a matrix exponential, computed once and applied to each
+        # initial state. The matrix exponential needs a dense matrix, and a sparse Hamiltonian gives a sparse one.
+        propagator = None
+        if hamiltonian.is_time_independent and len(basis.states) <= config.MAX_STATES_FOR_DEFAULT_HAMILTONIAN_EXPONENTIAL:
+            propagator = scipy.linalg.expm(-1j * as_dense_matrix(hamiltonian.get_matrix(0), warn=False) * duration)
 
         def final_wavefunctions(initial_wavefunctions_by_dof: dict[DegreeOfFreedom, Vector] | None=None):
             """ The final wavefunctions of the basis states, or of the reduced basis states tensored with the initial wavefunctions of
@@ -175,9 +184,12 @@ class Gate(Process):
                 else:
                     initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
 
-                final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
-                if 'time_evals' in ode_solver_kwargs:
-                    final_state = final_state[-1]
+                if propagator is not None:
+                    final_state = initial_state.propagate_using_unitary(propagator)
+                else:
+                    final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
+                    if 'time_evals' in ode_solver_kwargs:
+                        final_state = final_state[-1]
                 # At the end of each evolution, project out the unwanted states.
                 # It is equivalent to do the projection at this stage (before building the process matrix)
                 #  compared to projecting the full process matrix.
@@ -219,82 +231,99 @@ class Gate(Process):
     @classmethod
     def from_lindbladian(cls, basis: StandardBasis, lindbladian: Lindbladian, duration: float, 
             dofs_to_trace_out: list[DegreeOfFreedom] | None = None,
-            initial_density_matrices_for_dofs_to_trace_out: list[State] | None = None,
+            initial_density_matrices_for_dofs_to_trace_out: list[Matrix] | None = None,
             reduced_basis: StandardBasis | None=None, 
             states_to_project: list[EnergyEigenstate] | None=None,
             levels_to_project: list[EnergyLevel] | None=None,
-            lindbladian_time_independent: bool = False, 
             lindbladian_commutes_at_later_times: bool = False, 
             ode_solver: str = 'odeintz',
-            **ode_solver_kwargs): # TODO: add an option for initial density matrices for the traced out DoFs.
+            **ode_solver_kwargs):
         """ Build a gate using either the matrix-exponentiated Lindbladian or by solving the Lindblad master equation for a complete set of initial states.
         
             - optional argument to trace out DOF or project out states. 
             - for projecting, specify a dictionary with keys 'basis' : StandardBasis & 'states to project' : list[EnergyEigenstate]
+            - for tracing out, give one initial density matrix per DOF to trace out.
             - The gate is built in the reduced or projected basis. 
+            - The gate is built from exp(L t) when Lindbladian.is_time_independent holds, no DOF is traced out, and the basis has at most
+                config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL states, and by solving the master equation otherwise.
+            - lindbladian_commutes_at_later_times=True builds the gate from exp(integral of L(t) dt). It is never the default, since the
+                commutation is not checked.
         """
         if dofs_to_trace_out is not None:
-            raise NotImplementedError("Tracing out DOFs from a larger subspace not yet implemented.")
+            _check_dofs_to_trace_out(basis, dofs_to_trace_out, initial_density_matrices_for_dofs_to_trace_out)
+            # Pair each traced-out DoF with its initial density matrix (DoFs hash by identity).
+            initial_density_matrices_by_dof = dict(zip(dofs_to_trace_out, initial_density_matrices_for_dofs_to_trace_out))
 
         projection, reduced_basis, states_to_project, unwanted_state_indices, computational_indices = _determine_projection_components(reduced_basis, states_to_project, levels_to_project, basis, dofs_to_trace_out)
 
-        # Use general t-dependent, non-commutating Lindbladian method unless user specifies otherwise 
-        if lindbladian_time_independent:
-            # Major simplification for time-independent Lindbladians: Process matrix is simply e^{-L t}
-            process_matrix = scipy.linalg.expm(lindbladian.get_matrix(0) * duration)
-            if projection:
-               process_matrix = basis.project_superoperator(process_matrix, computational_indices) 
-
+        # For a time-independent Lindbladian, the full-space propagator is a matrix exponential, computed once and applied
+        # to each initial state. When tracing out, the default is d(d+1)/2 solves on the reduced space, which is cheaper
+        # than the exponential of the N^2 x N^2 Lindbladian.
+        # The matrix exponential and quad_vec need dense matrices, and a sparse Lindbladian gives sparse ones.
+        if dofs_to_trace_out is None and lindbladian.is_time_independent and len(basis.states) <= config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL:
+            propagator = scipy.linalg.expm(as_dense_matrix(lindbladian.get_matrix(0), warn=False) * duration)
         elif lindbladian_commutes_at_later_times:
-            # Lindbladian is time dependent but commutes with itself at later times: Integrate the lindbladian matrix forward in time from t = 0 to t = duration            
-            L_integral, err = quad_vec(lindbladian.get_matrix, 0., duration)
-            process_matrix = scipy.linalg.expm(L_integral)
-            if projection:
-                process_matrix = basis.project_superoperator(process_matrix, computational_indices) 
+            L_integral, err = quad_vec(lambda t: as_dense_matrix(lindbladian.get_matrix(t), warn=False), 0., duration)
+            propagator = scipy.linalg.expm(L_integral)
         else:
-            # For general lindbladian, time-evolve each |i><j| and then reconstruct process matrix from all d^2 combinations.
-            # 1. Create initial density matrices |i><j| for all i,j in the d-dimensional Hilbert space. 
-            # 2. Forming |i><j| gives you 1 of the d^2 columns of the process matrix. 
+            propagator = None
+
+        # Without tracing out, a matrix-exponentiated propagator is the projection of the process matrix onto the computational states.
+        # Building it column by column would cost N^2 matrix-vector products of size N^2.
+        if propagator is not None and dofs_to_trace_out is None:
+            process_matrix = basis.project_superoperator(propagator, computational_indices) if projection else propagator
+            return cls(reduced_basis, process_matrix, unitary=None)
+
+        # Column i*d + j of the process matrix is the gate applied to |j><i|, for all i,j in the d-dimensional Hilbert space. When tracing
+        # out DoFs, the gate acts on the reduced basis: we propagate each |j><i| on the reduced basis tensored with the fixed initial
+        # density matrices for the traced-out DoFs.
+        initial_vectors = basis.vectors if dofs_to_trace_out is None else reduced_basis.vectors
+
+        def final_density_matrix(i: int, j: int) -> Matrix:
+            """ The gate applied to |j><i|: adjoin the initial density matrices of the traced-out DoFs, evolve, project, and trace out. """
+            # Necessary to do |vector_p > <vector| to get correct basis ordering after projection
+            initial_density_matrix = np.outer(initial_vectors[j], initial_vectors[i])
+            if dofs_to_trace_out is None:
+                initial_state = State.from_density_matrix(basis, initial_density_matrix)
+            else:
+                initial_state = State.from_density_matrix_with_new_components(basis, initial_density_matrix, initial_density_matrices_by_dof)
+            if propagator is not None:
+                final_state = initial_state.propagate_using_process_matrix(propagator)
+            else:
+                final_state = initial_state.propagate_using_master_equation(lindbladian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
+                if 'time_evals' in ode_solver_kwargs:
+                    final_state = final_state[-1]
+            if projection:
+                final_state = final_state.project_out_states(states_to_project, reduced_basis)
             if dofs_to_trace_out is not None:
-                raise NotImplementedError(f"Building a gate on a subspace from a Lindbladian on a larger Hilbert space is not yet implemented.")
+                # The partial trace is linear, so applying it to the evolved (generally non-Hermitian) operator |j><i| x rho_traced
+                # gives the action of the reduced channel on |j><i|.
+                final_state = final_state.trace_out_degrees_of_freedom(dofs_to_trace_out)
+            return final_state.density_matrix
 
-            process_matrix_columns = []
-            # When projecting, loop over all vectors in the total basis and then skip the ones that will be zero, i.e. set those cols = zero and skip evolution.   
-                # Projection does this redundantly by setting the appropriate parts to zero. But skipping t-evolution saves substantially on computation.
-            for i, vector in enumerate(basis.vectors):
-                for j, vector_p in enumerate(basis.vectors):
-                    if projection and ((i in unwanted_state_indices) or (j in unwanted_state_indices)):
-                        # Skip pure non-computational basis states, e.g. Rydberg or Raman states  
-                        continue
-
-                    # Necessary to do |vector_p > <vector| to get correct basis ordering after projection  
-                    initial_state = State.from_density_matrix(basis, np.outer(vector_p, vector))
-                    if 'time_evals' in ode_solver_kwargs:
-                        states = initial_state.propagate_using_master_equation(lindbladian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
-                        final_state = states[-1]
-                    else:
-                        final_state = initial_state.propagate_using_master_equation(lindbladian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
-
-                    if projection: 
-                        final_state = final_state.project_out_states(states_to_project, reduced_basis) 
-                    # Supervector of final state gives you 1 column of the process matrix  
-                    process_matrix_columns.append(final_state.supervector) 
-    
-            process_matrix = np.array(process_matrix_columns).T # tranpose ensures column behavior  
-
+        # When projecting, skip the basis states that will be projected out: their columns are zero, and skipping their evolution
+        # saves substantially on computation.
+        kept_indices = [i for i in range(len(initial_vectors)) if i not in unwanted_state_indices]
+        # The evolution, the projection and the partial trace commute with the adjoint for any H, and the traced-out density matrices
+        # are Hermitian (checked above). So the gate on |j><i| with j < i is the adjoint of the gate on |i><j|: d(d+1)/2 evolutions
+        # instead of d^2.
+        final_density_matrices = {}
+        for i in kept_indices:
+            for j in kept_indices:
+                final_density_matrices[i, j] = final_density_matrices[j, i].conj().T if j < i else final_density_matrix(i, j)
+        process_matrix = np.array([reduced_basis.compute_supervector_from_density_matrix(final_density_matrices[i, j])
+                                   for i in kept_indices for j in kept_indices]).T # tranpose ensures column behavior
         return cls(reduced_basis, process_matrix, unitary=None)
 
     @classmethod
     def from_lindbladian_function(cls, basis: StandardBasis, lindbladian_function: Callable, duration: float,  
-            parameters: dict[str, float], noise: Noise | None = None, lindbladian_time_independent: bool=False, 
-            lindbladian_commutes_at_later_times: bool = False): 
+            parameters: dict[str, float], noise: Noise | None = None, lindbladian_commutes_at_later_times: bool = False):
         """ Build a gate from a hamiltonian function and its arguments."""
         parameter_names = list(parameters.keys())
 
         @wraps(lindbladian_function)
         def process_matrix_function(*args, **kwargs):
             gate = cls.from_lindbladian(basis, lindbladian_function(*args, **kwargs), duration,
-                                        lindbladian_time_independent=lindbladian_time_independent,
                                         lindbladian_commutes_at_later_times=lindbladian_commutes_at_later_times)
             return gate.process_matrix
 
@@ -492,9 +521,9 @@ def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_
                               f"correspond to whole levels of the degrees of freedom. Use levels_to_project to project out such levels.")
     return (reduced_basis, states_to_project)
 
-def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list):
+def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[DegreeOfFreedom], initial_states: list | None):
     """ Raise an error unless one initial state is given for each DoF to trace out, each of these DoFs is in the basis once, and
-        each initial density matrix is Hermitian. """
+        each initial state has the dimension of its DoF, with each initial density matrix Hermitian. """
     if not initial_states:
         raise IonSimError('Initial states must be given for the degrees of freedom to trace out.')
     if len(dofs_to_trace_out) != len(initial_states):
@@ -510,6 +539,10 @@ def _check_dofs_to_trace_out(basis: StandardBasis, dofs_to_trace_out: list[Degre
         seen.add(dof)
 
     for dof, initial_state in zip(dofs_to_trace_out, initial_states):
+        dimension = len(dof.energy_levels)
+        if np.shape(initial_state) not in [(dimension,), (dimension, dimension)]:
+            raise IonSimError(f'Initial state of the degree of freedom to trace out {dof} has shape {np.shape(initial_state)}, but the '
+                              f'degree of freedom has dimension {dimension}.')
         if np.ndim(initial_state) == 2 and not np.allclose(initial_state, np.conj(initial_state).T, rtol=0, atol=NUMERICAL_EQUIVALENCE_THRESHOLD):
             raise IonSimError(f'Initial density matrix of the degree of freedom to trace out {dof} is not Hermitian.')
 

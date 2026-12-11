@@ -43,7 +43,8 @@ def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | Non
             A Y B --> (B^{T} kron A) y 
 
     """ 
-    #Note: np.kron silently fails for sparse matrix inputs; instead use kron from scipy.sparse 
+    #Note: np.kron silently fails for sparse matrix inputs; instead use kron from scipy.sparse, which returns a sparse matrix.
+    kron = skron if sparse.issparse(A) or sparse.issparse(B) else np.kron
     if A is None and B is None:
         raise IonSimError('Input error: Specify either a left or right matrix A or B.')
 
@@ -58,19 +59,13 @@ def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | Non
 
     # Default behavior: If one matrix input is none, assume it is the identity. 
     if A is None and B is not None:
-        result = skron(B.T, np.eye(N))
+        return kron(B.T, np.eye(N))
     elif B is None and A is not None:
-        result = skron(np.eye(N), A) 
+        return kron(np.eye(N), A)
     elif A is not None and B is not None:
-        result = skron(B.T, A)
+        return kron(B.T, A)
     else:
         assert False, "A and B should not be None here"
-
-    # If one or both matrices are sparse, return a sparse matrix 
-    if sparse.issparse(A) or sparse.issparse(B):
-        return result
-    else:
-        return result.toarray()
 
 def solve_time_evolution_equation(interaction_function: Callable, initial_state_vector: Vector, duration: float,
     time_evals: Vector | None = None, ode_solver: str = 'odeintz', apply: Callable | None = None, **kwargs):
