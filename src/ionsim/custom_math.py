@@ -19,9 +19,11 @@ from scipy.integrate import odeint, solve_ivp, ode, ODEintWarning
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse import kron as skron 
+from scipy.linalg.blas import get_blas_funcs
 
 from ionsim.custom_types import Vector, AnyMatrix 
 from ionsim.ionsim_error import IonSimError
+from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | None=None) -> AnyMatrix:
     """Helper function to convert matrix multiplication to a superoperator form. 
@@ -389,3 +391,61 @@ def trapz_for_matrix(ys: Vector, xs: Vector, *args, **kwargs):
         row, column = index_map[k]
         integral[row, column] = result
     return integral
+
+def trapezoid_weights(xs: Vector) -> np.ndarray:
+    """ Trapezoid-rule weights w_k for the grid xs, so that sum_k w_k f(x_k) estimates the integral of f from x_0 to
+            x_{n-1}: half the spacing to each neighbor, i.e. (x_1 - x_0)/2 at the first point and (x_{k+1} - x_{k-1})/2
+            inside. The grid may be non-uniform but must be one-dimensional, strictly increasing, with at least two points.
+    """
+    xs = np.asarray(xs, dtype=float)
+    if xs.ndim != 1 or len(xs) < 2:
+        raise IonSimError(f'A quadrature grid needs at least two points in one dimension, got {xs}.')
+    spacings = np.diff(xs)
+    if np.any(spacings <= 0):
+        raise IonSimError('The points of a quadrature grid must be strictly increasing.')
+    weights = np.zeros(len(xs))
+    weights[:-1] += spacings / 2
+    weights[1:] += spacings / 2
+    return weights
+
+def weighted_sum(function: Callable[[float], Any], xs: Vector, weights: Vector,
+                 zero_weight_threshold: float = NUMERICAL_EQUIVALENCE_THRESHOLD) -> np.ndarray | float | complex:
+    """ The weighted sum sum_k w_k function(x_k), e.g. a quadrature with weights w_k.
+
+        The function may return scalars, vectors, or matrices (dense or scipy.sparse). The sum is accumulated as the points are
+        evaluated: it is updated in place (BLAS axpy) and each evaluation is released before the next, so at most the running
+        sum and one evaluation are held in memory. The function's values are never modified, so it may return cached arrays.
+        Points with |weight| < zero_weight_threshold are not evaluated.
+
+        Returns a weighted sum with type matching the input function's return type. 
+    """
+    if len(xs) != len(weights):
+        raise IonSimError(f'Incompatible dimensions: Received {len(xs)} points but {len(weights)} weights.')
+    total = None
+    for x, weight in zip(xs, weights):
+        if np.abs(weight) < zero_weight_threshold:
+            continue
+        value = function(x)
+        if sparse.issparse(value):
+            value = value.toarray()
+        value = np.asarray(value)
+        if total is None:
+            # A new array, so the running sum never aliases (and never modifies) the function's value
+            total = weight * value
+            # Convert scalar to array for same add-in-place operations 
+            if total.ndim > 0:
+                total = np.ascontiguousarray(total)  # so later terms can be added in place
+        elif np.iscomplexobj(value) and not np.iscomplexobj(total):
+            total = total + weight * value  # the first complex value makes the sum complex
+        elif value.ndim > 0 and value.dtype == total.dtype and value.dtype.char in 'fdFD' and value.flags.c_contiguous:
+            # total += weight * value in place with BLAS axpy function, without a temporary array the size of the value
+            total_flat = total.reshape(-1)
+            updated = get_blas_funcs('axpy', (total_flat,))(value.reshape(-1), total_flat, a=weight)
+            if updated is not total_flat:  # axpy works in place for contiguous arrays of its own type; just in case
+                total = updated.reshape(total.shape)
+        else:
+            total += weight * value
+        del value  # release this evaluation before computing the next one
+    if total is None:
+        raise IonSimError('Every weight of the weighted sum is zero.')
+    return total.item() if total.ndim == 0 else total

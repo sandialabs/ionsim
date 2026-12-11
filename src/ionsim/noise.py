@@ -7,15 +7,16 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
-from ionsim.custom_math import trapz_for_matrix
+from ionsim.custom_math import trapezoid_weights, weighted_sum
 from ionsim.custom_types import Vector
 from ionsim.ionsim_error import IonSimError
 
 import numpy as np
 from dataclasses import dataclass
 from functools import wraps
-from typing import Callable
+from typing import Any, Callable
 import inspect
+from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def _gaussian(x: float, standard_deviation: float, mean: float = 0):
     """A normalized Gaussian function."""
@@ -59,9 +60,24 @@ class Noise:
             return _PROBABILITY_DENSITY_FUNCTIONS[pdf_name](x, **pdf_parameters)
         return cls(parameter_name, pdf, domain_arguments)
 
+    def quadrature_weights(self) -> np.ndarray:
+        """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the
+                domain arguments x_k, where p is the probability density function. Output weights are normalized. """
+        weights = trapezoid_weights(self.domain_arguments)
+        weights *= np.array([self.probability_density_function(x) for x in self.domain_arguments])
+        # Normalize weights (after including the density, so that they sum to 1):
+        total = weights.sum()
+        if not total > NUMERICAL_EQUIVALENCE_THRESHOLD:
+            raise IonSimError('The probability density function of the noise is zero at every domain argument.')
+        return weights / total
+
+    def average_function(self, function: Callable[[float], Any]) -> np.ndarray | float | complex:
+        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
+            Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory.  """
+        return weighted_sum(function, self.domain_arguments, self.quadrature_weights())
+
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""
-
         @wraps(matrix_function)
         def wrapper(*args, **kwargs):
             # Locate the named parameter in the arguments, either
@@ -75,12 +91,10 @@ class Noise:
 
             base_value = bound.arguments[self.parameter_name]
 
-            def call_noisy(delta):
-                noisy_value = base_value + delta
+            def call_noisy(x):
+                noisy_value = base_value + x 
                 bound.arguments[self.parameter_name] = noisy_value
                 return matrix_function(*bound.args, **bound.kwargs)
 
-            ys = np.array([self.probability_density_function(darg) * call_noisy(darg)
-                           for darg in self.domain_arguments])
-            return trapz_for_matrix(ys, self.domain_arguments)
+            return self.average_function(call_noisy)
         return wrapper
