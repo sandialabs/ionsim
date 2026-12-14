@@ -1072,3 +1072,8 @@ class _TrappedIonSystem:
                       f"{_TrappedIonSystem.has_degenerate_modes(frequencies)}). Phases within degenerate subspaces "
                       "are not fixed.")
         return displacements
+
+
+
+
+# TODO: Add interchain coupling between two IonChain objects given a distance vector d 
