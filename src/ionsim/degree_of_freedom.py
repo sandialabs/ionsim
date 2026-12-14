@@ -27,6 +27,7 @@ from ionsim.collective_motional_energy_level import CollectiveMotionalEnergyLeve
 from ionsim.zeeman_solver import ZeemanHyperfineSolver
 from ionsim.ionsim_error import IonSimError
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD, STRUCTURAL_KEYS, PROJECTION_KEYS, ALLOWED_QUANTUM_NUMBER_KEYS
+from ionsim.atomic_data_providers import AtomicDataProvider, ArcDataProvider
 
 UNCOUPLED_OVERLAP_WARNING_THRESHOLD = 0.9
 
@@ -87,7 +88,8 @@ class AtomicStructure(DegreeOfFreedom):
     @classmethod
     def from_species(cls, species: str, term_symbols: list[str] | None = None, level_names: list[str] | None = None,
             quantum_numbers: list[dict] | None = None, level_aliases: list[str] | None = None, name: str | None = None,
-            magnetic_field: float = 0., include_sink: bool = False, **kwargs):
+            magnetic_field: float = 0., include_sink: bool = False,
+            data_provider: AtomicDataProvider | None = None, use_arc: bool = False, **kwargs):
         """Build the atomic structure degree of freedom for a particular species of atom.
 
         Args:
@@ -106,6 +108,13 @@ class AtomicStructure(DegreeOfFreedom):
             magnetic_field: Static magnetic field used for Zeeman shifts, in the Zeeman solver's field units (gauss by default).
             include_sink: Append a SinkLevel (named 'sink') after the other levels, to collect population that decays to
                 states outside the simulated levels (see DissipatorSpontaneousEmission, decay_to_sink=True).
+            data_provider: Optional AtomicDataProvider consulted for any requested manifold that is not in the species
+                config file. Opt-in: with no provider (the default) a missing manifold raises, exactly as before, so
+                results stay reproducible from the YAML alone. A provider only *supplies missing* manifolds; it never
+                overrides or duplicates a shipped one. See ionsim.atomic_data_providers.
+            use_arc: Convenience flag; if True and no data_provider is given, use a default ArcDataProvider() (requires
+                the optional ARC dependency). For temperature-dependent lifetimes, branching ratios, or HFS overrides,
+                pass a configured ArcDataProvider via data_provider instead.
             **kwargs: Options passed to ZeemanHyperfineSolver, e.g. ``approximation``.
 
             Without ``level_names`` or ``quantum_numbers``, every sublevel of the manifolds in ``term_symbols`` is included, in the
@@ -117,6 +126,13 @@ class AtomicStructure(DegreeOfFreedom):
         atomic_mass = config_data['mass'] # Daltons
         atomic_charge = config_data['charge'] # Daltons
         atomic_number = config_data['Z'] # Atomic number, number of protons 
+
+        # Opt-in: resolve a data provider (explicit one takes precedence over the use_arc convenience flag). With no
+        # provider, any requested-but-missing manifold raises below, exactly as before.
+        if data_provider is None and use_arc:
+            data_provider = ArcDataProvider()
+        if data_provider is not None:
+            levels_data = cls._inject_missing_manifolds(species, levels_data, term_symbols, quantum_numbers, data_provider)
 
         if level_names and quantum_numbers:
             raise IonSimError("Specify either level names or quantum numbers, not both.")
@@ -161,6 +177,81 @@ class AtomicStructure(DegreeOfFreedom):
                 levels = [replace(level, alias=level_aliases[level_names.index(level.name)]) for level in levels]
 
         return cls(levels + [SinkLevel()] if include_sink else levels, atomic_mass, atomic_charge, name)
+
+    @classmethod
+    def _inject_missing_manifolds(cls, species: str, levels_data: list[dict], term_symbols: list[str] | None,
+                                  quantum_numbers: list[dict] | None, provider: AtomicDataProvider) -> list[dict]:
+        """ Append provider-supplied manifolds for any requested manifold that is not already in levels_data.
+
+            Collects the requested term symbols from both request styles: the explicit `term_symbols` list, and the
+            `quantum_numbers` path, whose structural keys (n, l, j) are turned back into a term symbol (e.g. n=53, l=1,
+            j=1.5 -> '53 P3/2') so a missing Rydberg manifold can be identified. Idempotent and non-destructive: a
+            manifold already present (by term symbol or by matching structural numbers) is never re-requested,
+            overridden, or duplicated; the original levels_data is not mutated. Only manifolds the provider actually
+            returns are added; anything it cannot supply is left for the normal 'missing manifold' errors downstream.
+        """
+        existing_term_symbols = {data['term_symbol'] for data in levels_data}
+
+        requested_term_symbols = list(term_symbols) if term_symbols is not None else []
+        if quantum_numbers:
+            for raw_qn in quantum_numbers:
+                term_symbol = cls._term_symbol_from_structural_qn(raw_qn, levels_data)
+                if term_symbol is not None:
+                    requested_term_symbols.append(term_symbol)
+
+        # Preserve order, de-duplicate, and drop anything already shipped.
+        missing = []
+        for term_symbol in requested_term_symbols:
+            if term_symbol not in existing_term_symbols and term_symbol not in missing:
+                missing.append(term_symbol)
+        if not missing:
+            return levels_data
+
+        augmented = list(levels_data)   # copy: never mutate the caller's config list
+        seen = set(existing_term_symbols)
+        for term_symbol in missing:
+            entry = provider.get_manifold(species, term_symbol)
+            if entry is not None and entry['term_symbol'] not in seen:   # check, then append if missing
+                augmented.append(entry)
+                seen.add(entry['term_symbol'])
+        return augmented
+
+    @classmethod
+    def _term_symbol_from_structural_qn(cls, raw_qn: dict, levels_data: list[dict]) -> str | None:
+        """ Reconstruct an LS term symbol (e.g. '53 P3/2') from a quantum-number dict's structural keys (n, l, j), but
+            only if no manifold already in levels_data matches those structural numbers.
+
+            Returns None if the dict lacks n/l/j, if l is not an s/p/d/f orbital, or if an existing manifold already
+            covers it (so a provider is not consulted for shipped levels). Used only to *identify* a possibly-missing
+            manifold; the authoritative j/l parsing for building levels still comes from the term symbol itself.
+        """
+        if not all(key in raw_qn for key in ('n', 'l', 'j')):
+            return None
+        try:
+            n = int(round(_to_float(raw_qn['n'])))
+            l = int(round(_to_float(raw_qn['l'])))
+            j = _to_float(raw_qn['j'])
+        except (TypeError, ValueError):
+            return None
+
+        # Skip if an existing manifold already matches these structural numbers (n, l, j). Guard compute_l/compute_j,
+        # which raise for term symbols they cannot parse (e.g. j1l2 '[3/2]1/2'); such entries simply don't match an LS
+        # (n, l, j) request, so treat a parse failure as 'no match' rather than letting it propagate.
+        for data in levels_data:
+            if data.get('n') is None:
+                continue
+            try:
+                if (int(round(data['n'])) == n and cls.compute_l(data['term_symbol']) == l
+                        and _is_equal(cls.compute_j(data['term_symbol']), j)):
+                    return None
+            except IonSimError:
+                continue
+
+        orbital_letter = {0: 'S', 1: 'P', 2: 'D', 3: 'F'}.get(l)
+        if orbital_letter is None:
+            return None
+        j_text = str(Fraction(j).limit_denominator(2))   # '1/2', '3/2', or '2' etc.
+        return f"{n} {orbital_letter}{j_text}"
 
     @classmethod
     def _levels_from_quantum_numbers(cls, quantum_numbers: list[dict], builders: list[_ManifoldBuilder],

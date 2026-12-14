@@ -21,6 +21,7 @@ np.kron = patched_kron
 
 from .basis import StandardBasis, XPauliBasis, XPauliAndFockBasis, PauliProductBasis
 from .degree_of_freedom import AtomicStructure, MotionalMode
+from .atomic_data_providers import AtomicDataProvider, ArcDataProvider, arc_transition_rate
 from .hamiltonian import Hamiltonian
 from .operator import Operator, EnergyShiftOperator, CouplingOperator, GeneralOperator
 from .state import State
