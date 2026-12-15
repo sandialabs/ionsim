@@ -426,12 +426,19 @@ class IonChain(TrappedIonCrystal):
         """ Returns an array of ion spacings between consecutive ions along axial direction. """
         return np.diff(self.get_axial_ion_positions())
 
-    def get_center_of_mass_position(self) -> tuple:
-        """ Get the center of mass position of the ion chain (trap frame, meters). """
-        positions = self.return_equilibrium_positions(dimensionless=False).reshape(3, self.num_ions)
+    def _center_of_mass_position(self, frame: FrameType) -> NDArray:
+        positions = self.return_equilibrium_positions(dimensionless=False, frame=frame).reshape(3, self.num_ions)
         masses = self._system.ions.masses
-        com_x, com_y, com_z = positions @ masses / np.sum(masses)
-        return com_x, com_y, com_z
+        return positions @ masses / np.sum(masses)
+
+    def get_trap_frame_center_of_mass_position(self) -> NDArray:
+        """ Mass-weighted center of mass of the chain's equilibrium positions, trap (principal-axis) frame, meters.
+            Shape (3,): (x, y, z). """
+        return self._center_of_mass_position(FrameType.TRAP)
+
+    def get_lab_frame_center_of_mass_position(self) -> NDArray:
+        """ Mass-weighted center of mass of the chain's equilibrium positions, lab frame, meters. Shape (3,): (x, y, z). """
+        return self._center_of_mass_position(FrameType.LAB)
 
     def get_axial_mode_frequencies(self):
         """ Returns the frequencies [rad/s] of the axial modes. """
@@ -571,7 +578,7 @@ class IonChain(TrappedIonCrystal):
         chain_summary["Ion axial spacing microns"] = spacing * 1E6 
         chain_summary["Ion coordinates microns"] = z_coordinates * 1E6 
 
-        com_x, com_y, com_z = self.get_center_of_mass_position()
+        com_x, com_y, com_z = self.get_trap_frame_center_of_mass_position()
         chain_summary["Center of mass positions microns"] = (com_x*1E6, com_y*1E6, com_z*1E6) 
 
         axial_freqs = self.get_axial_mode_frequencies()
@@ -1074,6 +1081,83 @@ class _TrappedIonSystem:
         return displacements
 
 
+def compute_interchain_mode_coupling_matrix(chain1: IonChain, chain2: IonChain, interchain_distance_vector: Vector) -> Matrix:
+    """ Coupling rates Omega[l, l'] [rad/s] between every normal mode l of chain1 and every normal mode l' of chain2, 
+            for two linear ion chains held in separate potential wells.
 
+        - chain1, chain2: IonChain objects
+        - interchain_distance_vector: lab-frame vector [m] from chain1's center of mass to chain2's center of mass
+            (mass-weighted, equilibrium positions). chain2 is translated so that its center of mass sits at chain1's center of mass plus this vector.
 
-# TODO: Add interchain coupling between two IonChain objects given a distance vector d 
+        Returns Omega[l, l'] a complex array of shape (chain1.num_modes, chain2.num_modes), indexed by the global mode indices of each crystal. 
+            The coupling is used in the interaction Hamiltonian H_int = sum_{l, l'} hbar * Omega[l, l'] / 2 * (a_l + a_l^dagger)(a_l' + a_l'^dagger),
+
+            Omega[l, l'] = (2 / hbar) * sum_{i in chain 1} sum_{j in chain 2} sum_{mu, nu} b[mu, i, l] D_ij[mu, nu] c[nu, j, l'],
+
+            using the dipole-dipole tensor: 
+            D_ij[mu, nu] = q_i q_j / (4 pi eps0 d_ij^3) * (delta_mu,nu - 3 e_ij[mu] e_ij[nu]),
+
+        where mu, nu are directional indices, b, c are the lab-frame mode participation vectors for chain 1, chain 2, d_ij is the equilibrium separation vector from ion i of chain1 
+            to ion j of chain2 (length |d_ij|, unit vector e_ij), and q_i, q_j are the ion charges. 
+        
+        Approximations and conventions:
+            - First order in the interchain interaction: each chain's equilibrium and normal modes are those of the isolated chain. 
+                The static curvature added by the other chain (dressing) and the shift of the equilibrium positions from inter-chain repulsion are neglected. 
+                This is accurate when the chains are well separated compared with their lengths, |Omega| is small compared with the intra-chain mode spacings.
+
+            - Signs follow the eigenvector sign convention of calculate_mode_participation_factors; |Omega| is physical.
+
+            - The result is complex in general. Real unless a chain has degenerate modes
+    """
+    for chain in (chain1, chain2):
+        if not isinstance(chain, IonChain):
+            # Generalized TrappedIonCrystal objects (2D/3D crystals) are not supported yet: their soft modes, dense
+            # spectra, and degeneracies make the first-order treatment here less reliable.
+            raise IonSimError(f"Interchain mode coupling is implemented for IonChain objects only. Received {type(chain).__name__}")
+    distance = np.asarray(interchain_distance_vector, dtype=float)
+    if distance.shape != (3,):
+        raise IonSimError(f"interchain_distance_vector must be a 3-element lab-frame vector in meters. "
+                          f"Received {interchain_distance_vector}")
+
+    # Lab-frame equilibrium positions, shape (3, N), with chain2 translated so that COM2 - COM1 = distance
+    positions1 = chain1.return_equilibrium_positions(dimensionless=False, frame=FrameType.LAB).reshape(3, chain1.num_ions)
+    positions2 = chain2.return_equilibrium_positions(dimensionless=False, frame=FrameType.LAB).reshape(3, chain2.num_ions)
+    shift = distance - (chain2.get_lab_frame_center_of_mass_position() - chain1.get_lab_frame_center_of_mass_position())
+    positions2 = positions2 + shift[:, np.newaxis]
+
+    # Pair separations d_ij = R_j - R_i, shape (3, N1, N2)
+    separations = positions2[:, np.newaxis, :] - positions1[:, :, np.newaxis]
+    pair_distances = np.sqrt(np.sum(separations ** 2, axis=0))
+    if np.min(pair_distances) <= NUMERICAL_EQUIVALENCE_THRESHOLD * chain1.characteristic_length:
+        raise IonSimError("Two ions of different chains coincide for this interchain_distance_vector: "
+                          f"minimum ion-ion distance {np.min(pair_distances):.3e} m")
+    unit_vectors = separations / pair_distances
+
+    # Pair tensors D_ij[a, b], shape (N1, N2, 3, 3)
+    k_e = 1 / (4 * np.pi * const.epsilon_0)
+    prefactor = k_e * np.outer(chain1.charges, chain2.charges) / pair_distances ** 3
+    dyadic = np.einsum('aij,bij->ijab', unit_vectors, unit_vectors)
+    pair_tensors = prefactor[:, :, np.newaxis, np.newaxis] * (np.eye(3) - 3 * dyadic)
+
+    participation1 = chain1.calculate_mode_participation_factors(frame=FrameType.LAB)   # (3, N1, 3 N1)
+    participation2 = chain2.calculate_mode_participation_factors(frame=FrameType.LAB)   # (3, N2, 3 N2)
+    
+    # Compute Omega by summation over ions and directions: 
+    coupling = np.einsum('ail,ijab,bjm->lm', participation1, pair_tensors, participation2)
+    return (2 / const.hbar) * coupling.astype(complex)
+
+def compute_interchain_mode_coupling(chain1: IonChain, chain2: IonChain, mode_index_chain1: int, mode_index_chain2: int, interchain_distance_vector: Vector) -> complex:
+    """ Coulomb coupling rate Omega_{l l'} [rad/s] between mode l = mode_index_chain1 of chain1 and mode
+        l' = mode_index_chain2 of chain2, with chain2's center of mass displaced from chain1's by the lab-frame vector
+        interchain_distance_vector [m]. Mode indices are global mode indices (0 to 3N - 1) of each chain; use
+        get_global_mode_index(branch, index_in_branch) to convert from a branch and an index within it.
+
+        Returns one element of compute_interchain_mode_coupling_matrix; see that function for the definition,
+        Hamiltonian convention, and approximations.
+    """
+    for chain in (chain1, chain2):
+        if not isinstance(chain, IonChain):
+            raise IonSimError(f"Interchain mode coupling is implemented for IonChain objects only. Received {type(chain).__name__}")
+    index1 = _standardize_indices([mode_index_chain1], chain1.num_modes)[0]
+    index2 = _standardize_indices([mode_index_chain2], chain2.num_modes)[0]
+    return complex(compute_interchain_mode_coupling_matrix(chain1, chain2, interchain_distance_vector)[index1, index2])

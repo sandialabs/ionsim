@@ -2,7 +2,9 @@ import unittest
 import numpy as np
 import scipy.constants as const
 from scipy.linalg import eigh
-from ionsim.trapped_ion_mode_analysis import TrappedIonCrystal, IonChain, BranchType
+from ionsim.trapped_ion_mode_analysis import (TrappedIonCrystal, IonChain, BranchType,
+                                             compute_interchain_mode_coupling,
+                                             compute_interchain_mode_coupling_matrix)
 from ionsim.ionsim_error import IonSimError
 from ionsim.testing import assert_array_close
 
@@ -114,7 +116,7 @@ class TestModeAnalysis(unittest.TestCase):
         self.assertTrue(np.all(spacing > 0))  # All spacings should be positive
 
         # Test that we can get center of mass
-        com_x, com_y, com_z = chain.get_center_of_mass_position()
+        com_x, com_y, com_z = chain.get_trap_frame_center_of_mass_position()
         self.assertIsInstance(com_x, (float, np.floating))
         self.assertIsInstance(com_y, (float, np.floating))
         self.assertIsInstance(com_z, (float, np.floating))
@@ -459,6 +461,158 @@ class TestModeAnalysisPhysics(unittest.TestCase):
         target = chain.get_two_central_ion_separation()
         wz = chain.find_axial_frequency_for_desired_central_ion_separation(target, bounds=(0.1e6, 0.5e6))
         np.testing.assert_allclose(wz, TPI * 0.3e6, rtol=1e-6)
+
+
+class TestInterchainModeCoupling(unittest.TestCase):
+    """ compute_interchain_mode_coupling(_matrix): Coulomb coupling Omega[l, l'] between the normal modes of two
+        separately trapped crystals. """
+    WX, WY, WZ = TPI * 3e6, TPI * 3.3e6, TPI * 0.6e6   # no accidental mode degeneracies for 2- and 3-ion chains
+
+    def _chain(self, num_ions=2, masses=YB_MASS, principal_axes=None):
+        return IonChain(num_ions, self.WX, self.WY, self.WZ, masses, 1, principal_axes=principal_axes)
+
+    @staticmethod
+    def _rotation(axis, angle):
+        """ Rotation matrix about a unit axis (Rodrigues). """
+        axis = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+        K = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+        return np.eye(3) + np.sin(angle) * K + (1 - np.cos(angle)) * K @ K
+
+    @staticmethod
+    def _pair_coupling(u1, u2, separation):
+        """ u1^T D(separation) u2 for two singly charged ions, D = C/|d|^3 (1 - 3 e e^T). """
+        C = const.e ** 2 / (4 * np.pi * const.epsilon_0)
+        d = np.linalg.norm(separation)
+        e = np.asarray(separation) / d
+        return C / d ** 3 * (u1 @ u2 - 3 * (u1 @ e) * (u2 @ e))
+
+    def test_two_ion_closed_form(self):
+        """ Two-ion chains: Omega_COM = |A + B| / (m w_COM), Omega_tilt = |A - B| / (m w_tilt), with A the coupling of
+            the two directly facing ion pairs and B the mean of the two offset pairs (separations d e_d -/+ s e_z). """
+        chain = self._chain()
+        mass = chain.atomic_masses[0]
+        s = chain.get_ion_spacing()[0]
+        e_z = np.array([0., 0., 1.])
+        for label, distance in (('side-by-side', np.array([29e-6, 0., 0.])), ('head-to-tail', np.array([0., 0., 40e-6]))):
+            for branch, u in (('radial0', np.array([1., 0., 0.])), ('radial1', np.array([0., 1., 0.]))):
+                with self.subTest(geometry=label, branch=branch):
+                    A = self._pair_coupling(u, u, distance)
+                    B = 0.5 * (self._pair_coupling(u, u, distance - s * e_z) + self._pair_coupling(u, u, distance + s * e_z))
+                    com = chain.get_global_mode_index(branch, 1)    # highest radial mode of the branch
+                    tilt = chain.get_global_mode_index(branch, 0)
+                    w = chain.normal_mode_frequencies
+                    omega_com = compute_interchain_mode_coupling(chain, chain, com, com, distance)
+                    omega_tilt = compute_interchain_mode_coupling(chain, chain, tilt, tilt, distance)
+                    self.assertIsInstance(omega_com, complex)
+                    np.testing.assert_allclose(abs(omega_com), abs(A + B) / (mass * w[com]), rtol=1e-9)
+                    np.testing.assert_allclose(abs(omega_tilt), abs(A - B) / (mass * w[tilt]), rtol=1e-9)
+
+    def test_point_charge_limit(self):
+        """ Far apart, the COM-COM coupling approaches the point-charge result |f| n q^2 / (4 pi eps0 m w d^3), with
+            f = 1 - 3 (u . e_d)^2 for COM motion along u. """
+        n = 3
+        chain = self._chain(n)
+        d = 2e-3
+        C = const.e ** 2 / (4 * np.pi * const.epsilon_0)
+        e_d = np.array([1., 0., 0.])
+        for branch, u in (('radial0', np.array([1., 0., 0.])), ('radial1', np.array([0., 1., 0.])),
+                          ('axial', np.array([0., 0., 1.]))):
+            with self.subTest(branch=branch):
+                com = chain.get_global_mode_index(branch, n - 1 if branch != 'axial' else 0)
+                f = 1 - 3 * (u @ e_d) ** 2
+                expected = abs(f) * n * C / (chain.atomic_masses[0] * chain.normal_mode_frequencies[com] * d ** 3)
+                omega = compute_interchain_mode_coupling(chain, chain, com, com, d * e_d)
+                np.testing.assert_allclose(abs(omega), expected, rtol=1e-4)
+
+    def test_internal_mode_coupling_falls_faster_than_com(self):
+        """ Internal (non-COM) modes carry no net dipole: their coupling falls off faster than 1/d^3. """
+        chain = self._chain(2)
+        com, tilt = chain.get_global_mode_index('radial0', 1), chain.get_global_mode_index('radial0', 0)
+        e_d = np.array([1., 0., 0.])
+        omega = {d: compute_interchain_mode_coupling_matrix(chain, chain, d * e_d) for d in (50e-6, 100e-6)}
+        com_ratio = abs(omega[50e-6][com, com] / omega[100e-6][com, com])
+        tilt_ratio = abs(omega[50e-6][tilt, tilt] / omega[100e-6][tilt, tilt])
+        np.testing.assert_allclose(com_ratio, 8, rtol=2e-2)     # ~1/d^3
+        np.testing.assert_allclose(tilt_ratio, 32, rtol=5e-2)   # ~1/d^5
+
+    def test_rotation_invariance(self):
+        """ Rotating both crystals' principal axes and the distance vector by the same rotation leaves Omega unchanged. """
+        chain1, chain2 = self._chain(2), self._chain(3, masses=[YB_MASS, BA_MASS, YB_MASS])
+        distance = np.array([25e-6, 10e-6, 5e-6])
+        reference = compute_interchain_mode_coupling_matrix(chain1, chain2, distance)
+        R = self._rotation([0.3, -0.5, 0.8], 0.7)                # lab_new = R @ lab_old
+        rotated1 = self._chain(2, principal_axes=chain1.principal_axes @ R.T)
+        rotated2 = self._chain(3, masses=[YB_MASS, BA_MASS, YB_MASS], principal_axes=chain2.principal_axes @ R.T)
+        rotated = compute_interchain_mode_coupling_matrix(rotated1, rotated2, R @ distance)
+        np.testing.assert_allclose(rotated, reference, rtol=1e-7, atol=1e-9 * np.max(np.abs(reference)))
+
+    def test_exchange_symmetry_and_wrapper(self):
+        """ Omega(chain1, chain2, d)[l, l'] = Omega(chain2, chain1, -d)[l', l]; the single-element function returns the
+            matching matrix element; the matrix has shape (3 N1, 3 N2) and is complex. """
+        chain1, chain2 = self._chain(2), self._chain(3, masses=[YB_MASS, BA_MASS, YB_MASS])
+        distance = np.array([30e-6, -8e-6, 12e-6])
+        forward = compute_interchain_mode_coupling_matrix(chain1, chain2, distance)
+        backward = compute_interchain_mode_coupling_matrix(chain2, chain1, -distance)
+        self.assertEqual(forward.shape, (chain1.num_modes, chain2.num_modes))
+        self.assertTrue(np.iscomplexobj(forward))
+        np.testing.assert_allclose(forward, backward.T, rtol=1e-12, atol=1e-12 * np.max(np.abs(forward)))
+        self.assertEqual(compute_interchain_mode_coupling(chain1, chain2, 4, 7, distance), complex(forward[4, 7]))
+
+    def test_center_of_mass_displacement(self):
+        """ The distance vector is between the chains' centers of mass: for a mixed-species chain (whose center of mass
+            is off the trap center), only the COM-to-COM vector matters, not the trap origins. """
+        mixed = self._chain(2, masses=[YB_MASS, BA_MASS])
+        self.assertGreater(abs(mixed.get_trap_frame_center_of_mass_position()[2]), 1e-9)
+        com = mixed.get_global_mode_index('radial0', 1)
+        distance = np.array([40e-6, 0., 0.])
+        omega = compute_interchain_mode_coupling(mixed, mixed, com, com, distance)
+        # Same physical arrangement built by hand: both chains' ions relative to their own centers of mass
+        positions = mixed.return_equilibrium_positions(dimensionless=False, frame='lab').reshape(3, 2)
+        com_position = positions @ mixed.atomic_masses / np.sum(mixed.atomic_masses)
+        relative = positions - com_position[:, np.newaxis]
+        pf = mixed.calculate_mode_participation_factors(frame='lab')[:, :, com]
+        C = const.e ** 2 / (4 * np.pi * const.epsilon_0)
+        expected = 0.
+        for i in range(2):
+            for j in range(2):
+                d_ij = (distance + relative[:, j]) - relative[:, i]
+                e_ij = d_ij / np.linalg.norm(d_ij)
+                D = C / np.linalg.norm(d_ij) ** 3 * (np.eye(3) - 3 * np.outer(e_ij, e_ij))
+                expected += pf[:, i] @ D @ pf[:, j]
+        np.testing.assert_allclose(omega.real, 2 * expected / const.hbar, rtol=1e-12)
+        self.assertEqual(omega.imag, 0.)
+
+    def test_center_of_mass_frames(self):
+        """ Trap- and lab-frame centers of mass are related by the principal-axes rotation; for a mixed-species chain the
+            center of mass is mass-weighted (off the trap center, toward the heavier ion). """
+        R = self._rotation([0.2, 0.9, -0.4], 1.1)
+        crystal = self._chain(2, masses=[YB_MASS, BA_MASS], principal_axes=R)
+        trap_com = crystal.get_trap_frame_center_of_mass_position()
+        lab_com = crystal.get_lab_frame_center_of_mass_position()
+        self.assertEqual(trap_com.shape, (3,))
+        np.testing.assert_allclose(lab_com, crystal.trap_to_lab_frame(trap_com), rtol=1e-12, atol=1e-18)
+        z = crystal.return_equilibrium_positions(dimensionless=False).reshape(3, 2)[2]
+        masses = crystal.atomic_masses
+        np.testing.assert_allclose(trap_com[2], z @ masses / np.sum(masses), rtol=1e-12)
+        heavier = int(np.argmax(masses))
+        self.assertGreater(trap_com[2] * z[heavier], 0)    # pulled toward the heavier (Yb) ion
+
+    def test_input_validation(self):
+        chain = self._chain(2)
+        for bad_vector in ([1e-5, 0.], [[1e-5, 0., 0.]], 1e-5):
+            with self.subTest(vector=bad_vector), self.assertRaises(IonSimError):
+                compute_interchain_mode_coupling_matrix(chain, chain, bad_vector)
+        with self.assertRaises(IonSimError):   # coincident ions (chains on top of each other)
+            compute_interchain_mode_coupling_matrix(chain, chain, np.zeros(3))
+        for bad_index in (6, -1):
+            with self.subTest(index=bad_index), self.assertRaises(IonSimError):
+                compute_interchain_mode_coupling(chain, chain, bad_index, 0, [30e-6, 0., 0.])
+        crystal = TrappedIonCrystal(2, self.WX, self.WY, self.WZ, YB_MASS, 1)   # general crystals: not supported yet
+        for args in ((crystal, chain), (chain, crystal)):
+            with self.subTest(types=[type(a).__name__ for a in args]), self.assertRaises(IonSimError):
+                compute_interchain_mode_coupling_matrix(*args, [30e-6, 0., 0.])
+            with self.subTest(types=[type(a).__name__ for a in args]), self.assertRaises(IonSimError):
+                compute_interchain_mode_coupling(*args, 0, 0, [30e-6, 0., 0.])
 
 
 if __name__ == '__main__':
