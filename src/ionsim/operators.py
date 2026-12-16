@@ -85,13 +85,6 @@ class EnergyShift(OperatorElement):
         if self.row_state.name != self.column_state.name: # or check equality between state objects? not currently allowed 
           raise IonSimError('Energy Shift must use same row and column state to represent a diagonal element.')
 
- #        if isinstance(self.strength, complex):
- #            if self.strength.imag > SMALLEST_ENERGY_SCALE: 
- #                raise IonSimError("Invalid energy shift matrix element. Element must be real valued. Energy strength = {self.strength}")
- #            else:
- #                object.__setattr__(self, 'strength', self.strength.real)
-
-
 # ---- Classes for operators ----  
 @dataclass(frozen=True, eq=False)
 class Operator(ABC):
@@ -100,12 +93,30 @@ class Operator(ABC):
     elements: list[OperatorElement]
     modulation_function: Callable | None=None
 
+#<<<<<<< HEAD
  #    def __post_init__(self):
  #        # Checks that all elements have non-zero strength compared to the smallest energy scale  
  #        #if any(np.abs(element.strength) < SMALLEST_ENERGY_SCALE for element in self.elements):
  #        # TODO: Consider changing to NUMERICAL THRESHOLD 
  #        if all(np.abs(element.strength) < NUMERICAL_EQUIVALENCE_THRESHOLD for element in self.elements):
  #            raise IonSimError("Invalid matrix element. Element must contain a non-zero strength value.")
+#=======
+    def __post_init__(self):
+        # Checks that all elements have non-zero strength compared to the smallest energy scale
+        if any(np.abs(element.strength) < SMALLEST_ENERGY_SCALE for element in self.elements):
+            raise IonSimError("Invalid matrix element. Element must contain a non-zero strength value.")
+        self._check_for_duplicate_elements()
+
+    def _check_for_duplicate_elements(self):
+        """ Each (row_state, column_state) position may hold at most one element. States compare by identity, as in basis lookups. """
+        seen = set()
+        for element in self.elements:
+            position = (element.row_state, element.column_state)
+            if position in seen:
+                raise IonSimError(f'{type(self).__name__} has more than one element at row state {element.row_state.name} and '
+                                  f'column state {element.column_state.name}; combine them into one element.')
+            seen.add(position)
+#>>>>>>> main
 
     @classmethod
     @abstractmethod
