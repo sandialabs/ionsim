@@ -99,6 +99,13 @@ source myvenv/bin/activate
 uv pip install -e ionsim
 ```
 
+If you are behind a corporate proxy, the `--system-certs` option may
+be necessary.
+
+```bash
+uv pip install --system-certs -e ionsim
+```
+
 ### Example Usage
 In the IonSim project directory, navigate to the `examples` directory 
 and use your version of python to run the MS gate example. 
