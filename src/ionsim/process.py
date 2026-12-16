@@ -157,33 +157,6 @@ class Gate(Process):
                 else:
                     initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
 
- #<<<<<<< HEAD
- #            if dofs_to_trace_out is None:
- #                initial_state = State.from_wavefunction(basis, vector)
- #            else:
- #                initial_state = State.from_wavefunction_with_new_components(basis, vector, initial_wavefunctions_by_dof)
- #
- #            if 'time_evals' not in ode_solver_kwargs:
- #                final_states.append(
- #                    initial_state.propagate_using_schrodinger_equation(
- #                        hamiltonian, duration,
- #                        ode_solver=ode_solver, **ode_solver_kwargs
- #                    )
- #                )
- #
- #            else:
- #                states = initial_state.propagate_using_schrodinger_equation(
- #                        hamiltonian, duration,
- #                        ode_solver=ode_solver, **ode_solver_kwargs
- #                    )
- #                final_states.append(states[-1])
- #            # At the end of each evolution, project out the unwanted states.  
- #            # It is equivalent to do the projection at this stage (before building the process matrix) 
- #            #  compared to projecting the full process matrix. 
- #            if projection: 
- #                final_states[-1] = final_states[-1].project_out_states(states_to_project, reduced_basis) 
- #
- #=======
                 final_state = initial_state.propagate_using_schrodinger_equation(hamiltonian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
                 if 'time_evals' in ode_solver_kwargs:
                     final_state = final_state[-1]
