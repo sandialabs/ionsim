@@ -7,15 +7,17 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
-from ionsim.custom_types import Vector
-from ionsim.ionsim_error import IonSimError
-from ionsim.custom_math import trapz_for_matrix
-
 import numpy as np
 from dataclasses import dataclass, field
 from functools import wraps
+from typing import Any, Callable
 import inspect
-from typing import Callable
+
+from ionsim.custom_math import trapezoid_weights, weighted_sum
+from ionsim.custom_types import Vector
+from ionsim.ionsim_error import IonSimError
+from ionsim.custom_math import trapz_for_matrix
+from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def _gaussian(x: float, standard_deviation: float, mean: float = 0):
     """A normalized Gaussian function."""
@@ -198,24 +200,41 @@ class Noise:
         ys = np.array([function_of_displacement(x) for x in xs])
         return np.tensordot(weights, ys, axes=1)
 
-    def add_noise_to_matrix_function(self, matrix_function: Callable):
-        """Replace a function with its average over the noisy parameter (self.average: the normalized realization weights,
-            with the domain scale if set). The noisy parameter is found by name in the function's signature, so it may be
-            passed positionally or as a keyword, in any order."""
-        signature = inspect.signature(matrix_function)
+    def quadrature_weights(self) -> np.ndarray:
+        """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the
+                domain arguments x_k, where p is the probability density function. Output weights are normalized. """
+        weights = trapezoid_weights(self.domain_arguments)
+        weights *= np.array([self.probability_density_function(x) for x in self.domain_arguments])
+        # Normalize weights (after including the density, so that they sum to 1):
+        total = weights.sum()
+        if not total > NUMERICAL_EQUIVALENCE_THRESHOLD:
+            raise IonSimError('The probability density function of the noise is zero at every domain argument.')
+        return weights / total
 
+    def average_function(self, function: Callable[[float], Any]) -> np.ndarray | float | complex:
+        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
+            Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory.  """
+        return weighted_sum(function, self.domain_arguments, self.quadrature_weights()) 
+
+    def add_noise_to_matrix_function(self, matrix_function: Callable):
+        """Replace a function with one averaged over the noisy parameter."""
         @wraps(matrix_function)
         def wrapper(*args, **kwargs):
-            bound = signature.bind(*args, **kwargs)
+            # Locate the named parameter in the arguments, either
+            # keyword or positional, so that we can change it later.
+            sig = inspect.signature(matrix_function)
+            signature = inspect.signature(matrix_function)
+            bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
-            if self.parameter_name not in bound.arguments:
+            if not self.parameter_name in bound.arguments:
                 raise IonSimError(f"No parameter {self.parameter_name!r} in the function to add noise to.")
+
             base_value = bound.arguments[self.parameter_name]
 
-            def displaced(delta):
-                call = signature.bind(*args, **kwargs)        # fresh binding for each displacement
-                call.apply_defaults()
-                call.arguments[self.parameter_name] = base_value + delta
-                return matrix_function(*call.args, **call.kwargs)
-            return self.average(displaced)
+            def call_noisy(x):
+                noisy_value = base_value + x 
+                bound.arguments[self.parameter_name] = noisy_value
+                return matrix_function(*bound.args, **bound.kwargs)
+
+            return self.average_function(call_noisy)
         return wrapper

@@ -22,7 +22,7 @@ import itertools
 from icecream import ic
 from scipy.integrate import quad_vec
 
-from ionsim.custom_math import trapz_for_matrix, finite_difference_derivatives
+from ionsim.custom_math import finite_difference_derivatives
 from ionsim.custom_types import Vector, Matrix, as_dense_matrix
 from ionsim.energy_level import EnergyLevel, EnergyEigenstate
 from ionsim.noise import Noise
@@ -47,6 +47,28 @@ class Process(ABC):
     def compute_process_fidelity(self, target_process_matrix: Matrix):
         """Compute the process fidelity with respect to a target process matrix T: Re Tr(T^dagger S)/d^2"""
         return np.vdot(target_process_matrix, self.process_matrix).real/len(self.process_matrix)
+
+    def compute_basis_state_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of finding the system in each state self.basis after applying the process to initial_state. 
+            Uses a default initial register state of all atoms in the |0> state if initial_state = None.
+
+            result[j] is the probability of basis.states[j] after the circuit acting on initial_state. 
+        """ 
+        if not isinstance(self.basis, StandardBasis):
+            raise IonSimError(f'Basis-state probabilities need a process in a StandardBasis, not a {type(self.basis).__name__}.')
+        if initial_state is None:
+            initial_state = State.from_coefficients(self.basis, np.eye(len(self.basis.vectors))[0])
+        elif initial_state.basis is not self.basis:
+            raise IonSimError('The initial state must be in the same basis as the process.')
+        final_state = initial_state.propagate_using_process_matrix(self.process_matrix)
+        return np.real(np.diag(final_state.density_matrix))
+
+    def compute_qubit_outcome_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of each computational-basis outcome of a register of qubits after applying the process.
+            Every degree of freedom of the (StandardBasis) basis must have two energy levels.  """ 
+        if not self.basis.is_qubit_basis:
+          raise IonSimError(f'Basis must be a qubit basis.') 
+        return self.compute_basis_state_probabilities(initial_state)
 
 @dataclass(frozen=True, eq=False)
 class Gate(Process):
@@ -393,6 +415,104 @@ class Gate(Process):
 #         """Build a gate from the name of a unitary-gate function."""
 #         unitary_function = cls.get_unitary_function(name)
 #         return cls.from_unitary_function(basis, unitary_function, *args, **kwargs)
+
+
+@dataclass(frozen=True, eq=False)
+class Circuit(Process):
+    """A quantum circuit (i.e., a series of gates) in a basis of states."""
+    gates: list[Gate]
+
+    @classmethod
+    def from_gates(cls, gates: list[Gate], noise: Noise | None = None):
+        """Build a circuit from a series of gates in the same basis."""
+        if any(gate.basis is not gates[0].basis for gate in gates):
+            raise IonSimError('All gates in a circuit must be in the same basis.')
+
+        if len(gates) == 0:
+            raise IonSimError(f"List of gates must not be empty, received: {gates}.")
+
+        deterministic = (noise is None) or all([noise.parameter_name not in gate.parameters for gate in gates])
+        if deterministic: 
+            process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
+            return cls(gates[0].basis, process_matrix, gates)
+
+        # The noise is quasi-static and shared by the whole circuit: for each noise value, every gate with the noisy
+        # parameter is evaluated at its base value plus that same offset, the gates are composed, and the circuit is
+        # averaged over the noise. 
+        assert noise is not None  # the deterministic case above covers noise=None
+        bindings: list[tuple[Callable, inspect.BoundArguments, float] | None] = []
+        for gate in gates:
+            if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
+                bound = inspect.signature(gate.process_matrix_function).bind(**gate.parameters)
+                bound.apply_defaults()
+                bindings.append((gate.process_matrix_function, bound, bound.arguments[noise.parameter_name]))
+            else:
+                bindings.append(None)
+
+        def circuit_process_matrix(delta: float) -> Matrix:
+            """The circuit's process matrix with the noisy parameter of each noisy gate offset by delta."""
+            process_matrix: Matrix | None = None
+            for gate, binding in zip(gates, bindings):
+                if binding is None:
+                    gate_process_matrix = gate.process_matrix
+                else:
+                    process_matrix_function, bound, base_value = binding
+                    bound.arguments[noise.parameter_name] = base_value + delta
+                    gate_process_matrix = process_matrix_function(*bound.args, **bound.kwargs)
+                # Gates are in chronological order, so later gates act on the left
+                process_matrix = gate_process_matrix if process_matrix is None else gate_process_matrix @ process_matrix
+            assert process_matrix is not None  # gates is not empty
+            return process_matrix
+
+        process_matrix = noise.average_function(circuit_process_matrix)
+        assert isinstance(process_matrix, np.ndarray)  # averaging matrices gives a matrix
+        return cls(gates[0].basis, process_matrix, gates)
+
+    def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
+        """ Computes a probability of observing an outcome when applying the circuit to a state. 
+            
+            Outcome is specified as a POVM projector operator, e.g. |0><0| 
+        
+        """ 
+        return predict_outcome_probability_from_process_matrix(initial_state, self.process_matrix, outcome_operator)
+
+    def predict_outcome_probabilities(self, initial_state: State, outcome_operators: list[Operator]) -> list[float]:
+        """ Computes a list of probabilities of observing outcomes when applying the circuit to a state. 
+            
+            Outcomes are specified as a list of projector operators, e.g. [|0><0|, |1><1|]. 
+        
+        """ 
+        outcome_probabilities = []
+        # It is more efficient to evaluate the circuit's action on the state ONCE and then loop over outcome operators. 
+
+        # Propagate the init state using the circuit 
+        propagated_state = initial_state.propagate_using_process_matrix(self.process_matrix) 
+
+        # Represent state and outcome operators in superket/superbra form 
+        for outcome_op in outcome_operators:
+            outcome_probabilities.append((outcome_op.superbra @ propagated_state.supervector).real) 
+
+        return np.array(outcome_probabilities)
+
+def _combine_process_matrices(process_matrices: list[Matrix]):
+    """Combine a series of process matrices (in chronological order) into a single process matrix for the whole circuit."""
+    if len(process_matrices) == 1:
+        return process_matrices[0]
+    else:
+        return np.linalg.multi_dot(process_matrices[::-1])
+
+
+def predict_outcome_probability_from_process_matrix(initial_state: State, process_matrix: Matrix, outcome_operator: Operator) -> float:
+    """ Predicts the outcome of a process matrix on a state after measurement/projection <==> outcome operator """   
+    propagated_state = initial_state.propagate_using_process_matrix(process_matrix)
+    return (outcome_operator.superbra @ propagated_state.supervector).real  
+
+def predict_outcome_probabilities_from_process_matrix(initial_state: State, process_matrix: Matrix, outcome_matrix: Matrix) -> Vector:
+    """ Predicts the probabilities of outcomes of a process matrix on a state after measurement/projection <==> outcome operator """   
+    propagated_state = initial_state.propagate_using_process_matrix(process_matrix)
+    return (outcome_matrix @ propagated_state.supervector).real  
+
+
 def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
                             levels_to_project: list[EnergyLevel] | None = None, full_basis: StandardBasis | None=None) -> tuple:
     """ Function to parse user input for projection information. """

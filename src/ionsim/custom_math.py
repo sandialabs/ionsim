@@ -10,6 +10,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import numpy as np
+import numpy.typing as npt 
 import warnings
 from typing import Any, Callable
 from scipy.integrate import trapezoid as trapz
@@ -19,9 +20,11 @@ from scipy.integrate import odeint, solve_ivp, ode, ODEintWarning
 from scipy import sparse
 from scipy.sparse import csr_matrix
 from scipy.sparse import kron as skron 
+from scipy.linalg.blas import get_blas_funcs
 
 from ionsim.custom_types import Vector, AnyMatrix 
 from ionsim.ionsim_error import IonSimError
+from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def matrix_AYB_multiply_to_superoperator(A: AnyMatrix | None, B: AnyMatrix | None=None) -> AnyMatrix:
     """Helper function to convert matrix multiplication to a superoperator form. 
@@ -391,7 +394,6 @@ def trapz_for_matrix(ys: Vector, xs: Vector, *args, **kwargs):
         integral[row, column] = result
     return integral
 
-
 ### Finite-difference derivatives ###
 # Stencils as (offsets in units of the step h, weights). First-derivative stencils are second-order accurate; the
 # one-sided versions are used next to a parameter bound or where the function is undefined (non-finite) on one side.
@@ -508,3 +510,79 @@ def finite_difference_derivatives(function: Callable, x0: Vector, order: int = 1
             hessian[i, j] = hessian[j, i] = mixed / (h_2[i] * h_2[j])
 
     return f0, jacobian, hessian
+
+def trapezoid_weights(xs: Vector) -> np.ndarray:
+    """ Trapezoid-rule weights w_k for the grid xs, so that sum_k w_k f(x_k) estimates the integral of f from x_0 to
+            x_{n-1}: half the spacing to each neighbor, i.e. (x_1 - x_0)/2 at the first point and (x_{k+1} - x_{k-1})/2
+            inside. The grid may be non-uniform but must be one-dimensional, strictly increasing, with at least two points.
+    """
+    xs = np.asarray(xs, dtype=float)
+    if xs.ndim != 1 or len(xs) < 2:
+        raise IonSimError(f'A quadrature grid needs at least two points in one dimension, got {xs}.')
+    spacings = np.diff(xs)
+    if np.any(spacings <= 0):
+        raise IonSimError('The points of a quadrature grid must be strictly increasing.')
+    weights = np.zeros(len(xs))
+    weights[:-1] += spacings / 2
+    weights[1:] += spacings / 2
+    return weights
+
+def weighted_sum(function: Callable[[float], Any], xs: Vector, weights: Vector,  
+                    zero_weight_threshold: float = NUMERICAL_EQUIVALENCE_THRESHOLD, dtype: npt.DTypeLike | None=None) -> np.ndarray | np.number: 
+    """ The weighted sum sum_k w_k function(x_k), e.g. a quadrature with weights w_k.
+
+        The function may return scalars, vectors, or matrices (dense or scipy.sparse) as specified by dtype. 
+
+        The function's values are never modified, so it may return cached arrays.
+        Points with |weight| < zero_weight_threshold are not evaluated.
+
+        Returns a weighted sum in the dtype of weight x f(x) or specified dtype.  
+    """
+    xs = np.asarray(xs)
+    weights = np.asarray(weights)
+    if len(xs) != len(weights):
+        raise IonSimError(f'Incompatible dimensions: Received {len(xs)} points but {len(weights)} weights.')
+    if len(xs) == 0:
+        raise IonSimError(f"x vector should have at least one element. x vector had {len(xs)} elements.")
+
+    # Set the sum's datatype -- either requested dtype or inferred from function output
+    sum_dtype = None if dtype is None else np.dtype(dtype)
+    if sum_dtype is not None and not np.can_cast(weights.dtype, sum_dtype, 'same_kind'):
+        raise IonSimError(f"Weights with dtype {weights.dtype} cannot be casted into data type {sum_dtype}.")
+        
+    total = None
+    # Perform sum over x, weight pairs 
+    for x, weight in zip(xs, weights):
+        # Check weight and convert possible sparse output to dense output 
+        if np.abs(weight) < zero_weight_threshold:
+            continue
+        value = function(x)
+        if sparse.issparse(value):
+            value = value.toarray()
+
+        # Extract value and dtype of value x weight 
+        value = np.asarray(value) # this will be converted when added to total  
+        if sum_dtype is None:
+            sum_dtype = np.result_type(value, weight)
+        if not np.can_cast(value.dtype, sum_dtype, 'same_kind'):
+            raise IonSimError(f"Function output of type {value.dtype} cannot be combined with sum type {sum_dtype}.")
+
+        # If first pass, create total
+        if total is None:
+            total = np.array(value, dtype=sum_dtype, order = 'C') 
+            total *= weight
+        elif sum_dtype.char in 'fdFD': 
+            # total += weight * value in place with BLAS axpy function, without a temporary array the size of the value
+            # Get a copy of value if its layout or dtype differ from the sum's
+            value = np.asarray(value, dtype=sum_dtype, order='C') # C-ordering to match total 
+            total_flat = total.reshape(-1)
+            updated = get_blas_funcs('axpy', (total_flat,))(value.reshape(-1), total_flat, a=weight)
+            if updated is not total_flat:  # axpy works in place for contiguous arrays of its own type; just in case
+                warnings.warn(f"BLAS axpy did not update the {total.dtype} running sum in place; memory usage may be inefficient.") 
+                total = updated.reshape(total.shape)
+        else:
+            total += weight * value
+        del value  # release this evaluation before computing the next one
+    if total is None:
+        raise IonSimError('Every weight of the weighted sum is zero.')
+    return total[()] if total.ndim == 0 else total  
