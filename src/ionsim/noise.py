@@ -179,26 +179,26 @@ class Noise:
         trapezoid = np.zeros_like(xs)
         trapezoid[:-1] += np.diff(xs) / 2.
         trapezoid[1:] += np.diff(xs) / 2.
-        density = np.array([self.density(x, **pdf_parameters) for x in xs], dtype=float)
+        density = np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
         weights = density * trapezoid
         total = weights.sum()
         if not np.isfinite(total) or total <= 0.:
             raise ValueError(f"The pdf has no weight on the quadrature grid (total {total}); check domain_arguments and the pdf parameters.")
         return xs, weights / total
 
-    def density(self, x: float, **pdf_parameters) -> float:
+    def probability_density(self, x: float, **pdf_parameters) -> float:
         """Probability density of displacement x, optionally with different pdf parameter values."""
         if not pdf_parameters:
             return self.probability_density_function(x)
         return self.parameterized_pdf(x, **self._resolved_pdf_parameters(pdf_parameters))
 
-    def average(self, function_of_displacement: Callable, **pdf_parameters):
-        """Noise average of function_of_displacement(x) (a scalar or array): sum_k w_k f(x_k) over the realizations, which
-            approximates the integral of pdf(x) f(x) dx; optionally with different pdf parameter values (e.g.
-            standard_deviation = 0.2)."""
-        xs, weights = self.realizations(**pdf_parameters)
-        ys = np.array([function_of_displacement(x) for x in xs])
-        return np.tensordot(weights, ys, axes=1)
+ #    def average(self, function_of_displacement: Callable, **pdf_parameters):
+ #        """Noise average of function_of_displacement(x) (a scalar or array): sum_k w_k f(x_k) over the realizations, which
+ #            approximates the integral of pdf(x) f(x) dx; optionally with different pdf parameter values (e.g.
+ #            standard_deviation = 0.2)."""
+ #        xs, weights = self.realizations(**pdf_parameters)
+ #        ys = np.array([function_of_displacement(x) for x in xs])
+ #        return np.tensordot(weights, ys, axes=1)
 
     def quadrature_weights(self) -> np.ndarray:
         """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the

@@ -50,10 +50,10 @@ class TestNoise(unittest.TestCase):
         # density with a different standard deviation
         sigma = 2.
         expected = np.exp(-0.5**2/(2*sigma**2)) / np.sqrt(2*np.pi*sigma**2)
-        self.assertAlmostEqual(self.noise.density(0.5, standard_deviation=sigma), expected, places=14)
-        self.assertEqual(self.noise.density(0.5), self.noise.probability_density_function(0.5))
+        self.assertAlmostEqual(self.noise.probability_density(0.5, standard_deviation=sigma), expected, places=14)
+        self.assertEqual(self.noise.probability_density(0.5), self.noise.probability_density_function(0.5))
         with self.assertRaises(ValueError):
-            self.noise.density(0.5, width=2.)
+            self.noise.probability_density(0.5, width=2.)
 
  #    def test_average(self):
  #        """ Noise average by the trapezoid rule on the (optionally scaled) grid """
@@ -76,7 +76,7 @@ class TestNoise(unittest.TestCase):
         noise = Noise('z', lambda x: np.exp(-x**2/2)/np.sqrt(2*np.pi), self.dzs)
         self.assertEqual(noise.variable_parameters, {})
         with self.assertRaises(ValueError):
-            noise.density(0., standard_deviation=2.)
+            noise.probability_density(0., standard_deviation=2.)
 #=======
     def test_add_noise_to_matrix_function_matches_trapezoid(self):
         """A noisy matrix function equals the normalized trapezoid rule applied entrywise to p(x) f(z + x)."""
