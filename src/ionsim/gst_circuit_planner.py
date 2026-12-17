@@ -93,7 +93,7 @@ def cramer_rao_bounds(fisher_information: Matrix, theta: Vector, relative: bool=
 
 
 def information_shares(group_fisher_information: list[Matrix]) -> np.ndarray:
-    """ Diagonal information share s_ig = (I_g)_ii / I_ii of each group g of circuits via I_g the group's Fisher information,
+    """ Diagonal information share s_ig = (I_g)_ii / I_ii of each group g of circuits via I_g the group's Fisher information
         about each parameter i. This represents the fraction of the information about theta_i that circuit group g carries if every
         other parameter were known (correlations ignored). Array (n_parameters, n_groups); nan where I_ii = 0. """
     groups = np.array([np.asarray(f, dtype=float) for f in group_fisher_information])
@@ -104,21 +104,13 @@ def information_shares(group_fisher_information: list[Matrix]) -> np.ndarray:
 
 
 def information_weights(group_fisher_information: list[Matrix], theta: Vector, tolerance: float=1e-10) -> np.ndarray:
-    """ Information weight of each group g of circuits for each parameter i, correlations with the other parameters included:
+    """ Information weight of each circuit group g for each parameter i, correlations with the other parameters included:
 
             w_ig = [I^-1 I_g I^-1]_ii / [I^-1]_ii ,     I = sum_g I_g
 
-        To first order the estimate is theta_hat_i - theta_i = v_i^T sum_g S_g, with v_i = I^-1 e_i and S_g the score (gradient
-        of the log-likelihood) of group g's data, independent between groups with Cov(S_g) = I_g. So Var(theta_hat_i) =
-        sum_g v_i^T I_g v_i, and w_ig is the fraction of the variance of theta_hat_i due to the shot noise of group g's data:
-        0 <= w_ig <= 1, sum_g w_ig = 1. Equivalently, w_ig is group g's share of the information along u_i = v_i / [I^-1]_ii,
-        the change of theta_i by one unit with the other parameters compensating as well as possible (e_i minus its
-        I-orthogonal projection onto the other parameters' directions); u_i^T I u_i = 1/[I^-1]_ii is the effective information.
+        Equivalently, w_ig is group g's share of the information for parameter i with parameters compensating. 
 
-        Unlike the diagonal share (information_shares), w does not depend on how the other parameters are defined (any
-        reparameterization that keeps theta_i). It does not flag groups that matter only by determining correlated parameters
-        precisely (their w can be ~0): information_dependences does. Array (n_parameters, n_groups); nan for parameters the
-        total information does not determine (see cramer_rao_bounds for theta and tolerance, used for the scaling).
+        returns an Array of shape (n_parameters, n_groups); nan for parameters the total information does not determine. 
     """
     groups = [np.asarray(f, dtype=float) for f in group_fisher_information]
     pseudo_inverse, scale, undetermined = _scaled_pseudo_inverse(sum(groups), theta, tolerance)
@@ -132,14 +124,14 @@ def information_weights(group_fisher_information: list[Matrix], theta: Vector, t
 
 
 def information_dependences(group_fisher_information: list[Matrix], theta: Vector, tolerance: float=1e-10) -> np.ndarray:
-    """ Dependence of each parameter i on each group g of circuits: the factor by which its Cramer-Rao bound grows when the
+    """ Dependence of each parameter i on each circuit group g: the factor by which its Cramer-Rao bound grows when the
         group is removed, every parameter estimated jointly,
 
             D_ig = b_i(I - I_g) / b_i(I) = sqrt( J_i(I) / J_i(I - I_g) ),     J_i(I) = 1/[I^-1]_ii (effective information)
 
         D_ig >= 1; inf where theta_i is determined by I but not without g; nan where I does not determine it. A group can be
         essential (large D) while carrying little information about theta_i itself (small share and weight), by determining
-        parameters correlated with theta_i. Array (n_parameters, n_groups); theta and tolerance as in cramer_rao_bounds.
+        parameters correlated with theta_i. Returns an array of shape (n_parameters, n_groups). 
     """
     groups = [np.asarray(f, dtype=float) for f in group_fisher_information]
     total = sum(groups)
