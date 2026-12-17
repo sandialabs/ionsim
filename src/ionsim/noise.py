@@ -196,10 +196,10 @@ class Noise:
         return weights / total
 
     def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
-        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the displacements x_k and
-            quadrature_weights w_k, optionally with different pdf parameter values (e.g. standard_deviation=0.2, which also
-            rescales the grid if domain_scale_parameter is set). Returns output matching the function's output type.
-            Weighted_sum function accumulates the sum to conserve memory.  """
+        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
+            Option to use different pdf parameter values. 
+
+            Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory. """ 
         xs, weights = self.realizations(**pdf_parameters)
         return weighted_sum(function, xs, weights)
 
