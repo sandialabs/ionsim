@@ -74,7 +74,7 @@ class Noise:
     def average_function(self, function: Callable[[float], Any]) -> np.ndarray | float | complex:
         """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
             Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory.  """
-        return weighted_sum(function, self.domain_arguments, self.quadrature_weights())
+        return weighted_sum(function, self.domain_arguments, self.quadrature_weights()) 
 
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""

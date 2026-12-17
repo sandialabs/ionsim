@@ -10,6 +10,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import numpy as np
+import numpy.typing as npt 
 import warnings
 from typing import Any, Callable
 from scipy.integrate import trapezoid as trapz
@@ -408,44 +409,62 @@ def trapezoid_weights(xs: Vector) -> np.ndarray:
     weights[1:] += spacings / 2
     return weights
 
-def weighted_sum(function: Callable[[float], Any], xs: Vector, weights: Vector,
-                 zero_weight_threshold: float = NUMERICAL_EQUIVALENCE_THRESHOLD) -> np.ndarray | float | complex:
+def weighted_sum(function: Callable[[float], Any], xs: Vector, weights: Vector,  
+                    zero_weight_threshold: float = NUMERICAL_EQUIVALENCE_THRESHOLD, dtype: npt.DTypeLike | None=None) -> np.ndarray | np.number: 
     """ The weighted sum sum_k w_k function(x_k), e.g. a quadrature with weights w_k.
 
-        The function may return scalars, vectors, or matrices (dense or scipy.sparse). The sum is accumulated as the points are
-        evaluated: it is updated in place (BLAS axpy) and each evaluation is released before the next, so at most the running
-        sum and one evaluation are held in memory. The function's values are never modified, so it may return cached arrays.
+        The function may return scalars, vectors, or matrices (dense or scipy.sparse) as specified by dtype. 
+
+        The function's values are never modified, so it may return cached arrays.
         Points with |weight| < zero_weight_threshold are not evaluated.
 
-        Returns a weighted sum with type matching the input function's return type. 
+        Returns a weighted sum in the dtype of weight x f(x) or specified dtype.  
     """
+    xs = np.asarray(xs)
+    weights = np.asarray(weights)
     if len(xs) != len(weights):
         raise IonSimError(f'Incompatible dimensions: Received {len(xs)} points but {len(weights)} weights.')
+    if len(xs) == 0:
+        raise IonSimError(f"x vector should have at least one element. x vector had {len(xs)} elements.")
+
+    # Set the sum's datatype -- either requested dtype or inferred from function output
+    sum_dtype = None if dtype is None else np.dtype(dtype)
+    if sum_dtype is not None and not np.can_cast(weights.dtype, sum_dtype, 'same_kind'):
+        raise IonSimError(f"Weights with dtype {weights.dtype} cannot be casted into data type {sum_dtype}.")
+        
     total = None
+    # Perform sum over x, weight pairs 
     for x, weight in zip(xs, weights):
+        # Check weight and convert possible sparse output to dense output 
         if np.abs(weight) < zero_weight_threshold:
             continue
         value = function(x)
         if sparse.issparse(value):
             value = value.toarray()
-        value = np.asarray(value)
+
+        # Extract value and dtype of value x weight 
+        value = np.asarray(value) # this will be converted when added to total  
+        if sum_dtype is None:
+            sum_dtype = np.result_type(value, weight)
+        if not np.can_cast(value.dtype, sum_dtype, 'same_kind'):
+            raise IonSimError(f"Function output of type {value.dtype} cannot be combined with sum type {sum_dtype}.")
+
+        # If first pass, create total
         if total is None:
-            # A new array, so the running sum never aliases (and never modifies) the function's value
-            total = weight * value
-            # Convert scalar to array for same add-in-place operations 
-            if total.ndim > 0:
-                total = np.ascontiguousarray(total)  # so later terms can be added in place
-        elif np.iscomplexobj(value) and not np.iscomplexobj(total):
-            total = total + weight * value  # the first complex value makes the sum complex
-        elif value.ndim > 0 and value.dtype == total.dtype and value.dtype.char in 'fdFD' and value.flags.c_contiguous:
+            total = np.array(value, dtype=sum_dtype, order = 'C') 
+            total *= weight
+        elif sum_dtype.char in 'fdFD': 
             # total += weight * value in place with BLAS axpy function, without a temporary array the size of the value
+            # Get a copy of value if its layout or dtype differ from the sum's
+            value = np.asarray(value, dtype=sum_dtype, order='C') # C-ordering to match total 
             total_flat = total.reshape(-1)
             updated = get_blas_funcs('axpy', (total_flat,))(value.reshape(-1), total_flat, a=weight)
             if updated is not total_flat:  # axpy works in place for contiguous arrays of its own type; just in case
+                warnings.warn(f"BLAS axpy did not update the {total.dtype} running sum in place; memory usage may be inefficient.") 
                 total = updated.reshape(total.shape)
         else:
             total += weight * value
         del value  # release this evaluation before computing the next one
     if total is None:
         raise IonSimError('Every weight of the weighted sum is zero.')
-    return total.item() if total.ndim == 0 else total
+    return total[()] if total.ndim == 0 else total  

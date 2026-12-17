@@ -77,23 +77,49 @@ class TestCustomMath(unittest.TestCase):
         assert_array_close(sparse_result, result)
 
     def test_weighted_sum_value_types(self):
-        """The result follows the values: plain numbers for scalars, arrays otherwise, real unless a value is complex."""
+        """By default the sum takes the dtype of the first weighted value: numpy scalars for scalar values, arrays otherwise."""
         xs, weights = [0., 1., 2.], [0.25, 0.5, 0.25]
-        cases = [('real scalar', lambda x: x**2, float, 1.5),
-                 ('complex scalar', lambda x: 1j * x, complex, 1j),
+        cases = [('real scalar', lambda x: x**2, np.float64, 1.5),
+                 ('complex scalar', lambda x: 1j * x, np.complex128, 1j),
                  ('real vector', lambda x: np.array([1., x]), np.ndarray, [1., 1.]),
-                 ('real then complex matrix', lambda x: np.eye(2) * (1j if x == 2. else 1.), np.ndarray, np.eye(2) * (0.75 + 0.25j)),
-                # Values the in-place (BLAS) update does not take directly
-                ('Fortran-ordered matrix', lambda x: np.asfortranarray(np.array([[1., x], [0., 1.]])), np.ndarray, [[1., 1.], [0., 1.]]),
-                ('mixed float32 and float64', lambda x: np.array([1., x], dtype=np.float32 if x == 1. else np.float64), np.ndarray, [1., 1.])]
+                 # Values the in-place (BLAS) update does not take directly
+                 ('Fortran-ordered matrix', lambda x: np.asfortranarray(np.array([[1., x], [0., 1.]])), np.ndarray, [[1., 1.], [0., 1.]]),
+                 ('Fortran-ordered first matrix, then C-ordered',
+                  lambda x: np.asfortranarray(np.array([[1., x], [0., 1.]])) if x == 0. else np.array([[1., x], [0., 1.]]),
+                  np.ndarray, [[1., 1.], [0., 1.]]),
+                 ('mixed float32 and float64', lambda x: np.array([1., x], dtype=np.float32 if x == 1. else np.float64), np.ndarray, [1., 1.])]
         for label, f, result_type, expected in cases:
             with self.subTest(label):
                 result = weighted_sum(f, xs, weights)
-                self.assertIs(type(result), result_type)  # plain float/complex for scalars, not NumPy scalars
+                self.assertIs(type(result), result_type)
                 assert_array_close(np.asarray(result), np.asarray(expected))
-                if result_type is np.ndarray:
-                    self.assertEqual(np.iscomplexobj(result), 'complex' in label)
+                self.assertEqual(np.iscomplexobj(result), 'complex' in label)
 
+    def test_weighted_sum_dtype(self):
+        """A requested dtype sets the dtype of the result, for scalars and arrays, and is checked against the values."""
+        xs, weights = [0., 1., 2.], [0.25, 0.5, 0.25]
+        cases = [('real scalar as complex', lambda x: x**2, complex, np.complex128, 1.5),
+                 ('real scalar as float32', lambda x: x**2, np.float32, np.float32, 1.5),
+                 ('real matrix as complex', lambda x: np.eye(2) * x, 'complex128', np.complex128, np.eye(2)),
+                 ('real then complex matrix', lambda x: np.eye(2) * (1j if x == 2. else 1.), complex, np.complex128,
+                  np.eye(2) * (0.75 + 0.25j))]
+        for label, f, dtype, result_dtype, expected in cases:
+            with self.subTest(label):
+                result = weighted_sum(f, xs, weights, dtype=dtype)
+                self.assertEqual(np.asarray(result).dtype, result_dtype)
+                if np.ndim(result) == 0:
+                    self.assertIs(type(result), result_dtype)  # numpy scalar of the requested dtype
+                assert_array_close(np.asarray(result), np.asarray(expected))
+        errors = [('complex values in a real dtype', lambda x: np.eye(2) * 1j, float, weights),
+                  ('real then complex without a dtype', lambda x: np.eye(2) * (1j if x == 2. else 1.), None, weights),
+                  ('complex weights in a real dtype', lambda x: np.eye(2), float, [0.25j, 0.5, 0.25])]
+        for label, f, dtype, w in errors:
+            with self.subTest(label):
+                with self.assertRaises(IonSimError):
+                    weighted_sum(f, xs, w, dtype=dtype)
+
+    def test_weighted_sum_does_not_modify_values(self):
+        xs, weights = [0., 1., 2.], [0.25, 0.5, 0.25]
         # A function returning the same array every time (e.g. a cached matrix) does not have it modified by the sum
         shared = np.eye(2)
         assert_array_close(weighted_sum(lambda x: shared, xs, weights), np.eye(2))

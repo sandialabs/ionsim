@@ -91,10 +91,10 @@ class TestNoise(unittest.TestCase):
         sigma = 0.2
         noise = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': sigma}, np.linspace(-8*sigma, 8*sigma, 401))
         variance = noise.average_function(lambda x: x**2)
-        self.assertIs(type(variance), float)
+        self.assertIs(type(variance), np.float64)
         self.assertAlmostEqual(variance, sigma**2, places=8)
         mean_phase = noise.average_function(lambda x: np.exp(1j * x))
-        self.assertIs(type(mean_phase), complex)
+        self.assertIs(type(mean_phase), np.complex128)
         self.assertAlmostEqual(mean_phase, np.exp(-sigma**2 / 2), places=8)
 
     def test_errors(self):
