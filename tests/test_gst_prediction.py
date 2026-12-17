@@ -8,6 +8,7 @@
 #***************************************************************************************************
 """ The evaluation methods of the circuit outcome probabilities (gate_set_tomography.GERM_POWER_METHOD) agree """
 import unittest
+from functools import partial
 
 import numpy as np
 from scipy.linalg import expm
@@ -53,8 +54,8 @@ def build_model(circuit_noise=False):
     model.set_parameter('SPAM_error', model='shared', guess=0.01, bounds=(0., 0.5))
     if circuit_noise:
         pdf = lambda x, standard_deviation: np.exp(-x**2 / (2. * standard_deviation**2)) / np.sqrt(2. * np.pi) / standard_deviation
-        noise = sm.Noise.from_pdf('over_rotation', pdf, {'standard_deviation': 0.02}, np.linspace(-4., 4., 9),
-                                  domain_scale_parameter='standard_deviation')
+        noise = sm.Noise('over_rotation', partial(pdf, standard_deviation=0.02), np.linspace(-4., 4., 9),
+                         domain_scale_parameter='standard_deviation')
         model.set_circuit_noise(noise, models=[X, Y], guess=0.02, bounds=(1e-4, 0.2))
     return model
 

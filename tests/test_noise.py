@@ -8,12 +8,13 @@
 #***************************************************************************************************
 
 import unittest
+from functools import partial
 
 import numpy as np
 
 from ionsim.custom_math import trapz_for_matrix
 from ionsim.ionsim_error import IonSimError
-from ionsim.noise import Noise
+from ionsim.noise import Noise, _gaussian
 from ionsim.testing import assert_array_close
 
 class TestNoise(unittest.TestCase):
@@ -26,7 +27,9 @@ class TestNoise(unittest.TestCase):
     def test_noise_creation(self):
         """Test the creation of noise from a named probability density function."""
         self.assertEqual(self.noise.parameter_name, 'z')
-        self.assertEqual(self.noise.probability_density_function.__name__, 'pdf')
+        # the named pdf with its parameters bound by keyword (functools.partial), callable as pdf(x)
+        self.assertEqual(self.noise.pdf_parameters, {'standard_deviation': 1, 'mean': 0})
+        self.assertAlmostEqual(self.noise.probability_density_function(0.5), np.exp(-0.125) / np.sqrt(2*np.pi), places=15)
         self.assertTrue(np.allclose(self.noise.domain_arguments, self.dzs))
 
     def test_add_noise_to_matrix_function(self):
@@ -42,42 +45,57 @@ class TestNoise(unittest.TestCase):
         for z in zs:
             assert_array_close(noisy_f(z), f(z))
 
-#<<<<<<< HEAD
     def test_pdf_parameters(self):
         """ The distribution's parameters are stored and can be varied """
         self.assertEqual(self.noise.pdf_parameters, {'standard_deviation': 1, 'mean': 0})
-        self.assertEqual(self.noise.variable_parameters, {'z_noise_standard_deviation': 1, 'z_noise_mean': 0})
+        self.assertEqual(self.noise.argument_name('standard_deviation'), 'z_noise_standard_deviation')
         # density with a different standard deviation
         sigma = 2.
         expected = np.exp(-0.5**2/(2*sigma**2)) / np.sqrt(2*np.pi*sigma**2)
         self.assertAlmostEqual(self.noise.probability_density(0.5, standard_deviation=sigma), expected, places=14)
         self.assertEqual(self.noise.probability_density(0.5), self.noise.probability_density_function(0.5))
-        with self.assertRaises(ValueError):
+        with self.assertRaises(IonSimError):
             self.noise.probability_density(0.5, width=2.)
 
- #    def test_average(self):
- #        """ Noise average by the trapezoid rule on the (optionally scaled) grid """
- #        # <x^2> of a Gaussian is the variance
- #        self.assertAlmostEqual(self.noise.average(lambda x: np.array([[x**2]]))[0, 0], 1., places=6)
- #        self.assertAlmostEqual(self.noise.average(lambda x: np.array([[x**2]]), standard_deviation=1.5)[0, 0], 1.5**2, places=4)
- #
- #        # A grid in units of the standard deviation follows the distribution's width
- #        scaled = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.01}, np.linspace(-8, 8, 161),
- #                                      domain_scale_parameter='standard_deviation')
- #        np.testing.assert_allclose(scaled.displacements(), 0.01*np.linspace(-8, 8, 161))
- #        for sigma in [0.01, 1e-4, 3.]:
- #            self.assertAlmostEqual(scaled.average(lambda x: np.array([[1.]]), standard_deviation=sigma)[0, 0], 1., places=10)
- #            self.assertAlmostEqual(scaled.average(lambda x: np.array([[x**2]]), standard_deviation=sigma)[0, 0] / sigma**2, 1., places=10)
- #        with self.assertRaises(ValueError):
- #            Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, self.dzs, domain_scale_parameter='width')
+    def test_average_function_with_pdf_parameters(self):
+        """ Noise average by the trapezoid rule on the (optionally scaled) grid, at other values of the pdf parameters """
+        # <x^2> of a Gaussian is the variance
+        self.assertAlmostEqual(self.noise.average_function(lambda x: np.array([[x**2]]))[0, 0], 1., places=6)
+        self.assertAlmostEqual(self.noise.average_function(lambda x: np.array([[x**2]]), standard_deviation=1.5)[0, 0], 1.5**2, places=4)
+
+        # A grid in units of the standard deviation follows the distribution's width
+        scaled = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.01}, np.linspace(-8, 8, 161),
+                                      domain_scale_parameter='standard_deviation')
+        np.testing.assert_allclose(scaled.displacements(), 0.01*np.linspace(-8, 8, 161))
+        for sigma in [0.01, 1e-4, 3.]:
+            self.assertAlmostEqual(scaled.average_function(lambda x: np.array([[1.]]), standard_deviation=sigma)[0, 0], 1., places=10)
+            # places=9: weighted_sum skips weights below 1e-12 (the tails beyond ~7 sigma), which moves <x^2> by ~2e-10
+            self.assertAlmostEqual(scaled.average_function(lambda x: np.array([[x**2]]), standard_deviation=sigma)[0, 0] / sigma**2, 1., places=9)
+        with self.assertRaises(IonSimError):        # the scale must be a pdf parameter
+            Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, self.dzs, domain_scale_parameter='width')
+        with self.assertRaises(IonSimError):        # ... with a positive value
+            scaled.realizations(standard_deviation=0.)
+
+    def test_partial_pdf(self):
+        """ A custom pdf given as functools.partial: its keyword arguments are the variable pdf parameters, positional
+            arguments stay fixed; the realizations match the equivalent named pdf """
+        def two_sided(x, center, width):
+            return 0.5 * (_gaussian(x, width, -center) + _gaussian(x, width, center))
+        grid = np.linspace(-6, 6, 25)
+        noise = Noise('z', partial(two_sided, 0., width=0.2), grid, domain_scale_parameter='width')
+        self.assertEqual(noise.pdf_parameters, {'width': 0.2})             # center (positional) is fixed
+        named = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_scale_parameter='standard_deviation')
+        for a, b in zip(noise.realizations(width=0.3), named.realizations(standard_deviation=0.3)):
+            np.testing.assert_allclose(a, b, rtol=1e-12)
+        with self.assertRaises(IonSimError):
+            noise.probability_density(0., center=1.)
 
     def test_unparameterized_pdf(self):
         """ Noise built from a plain pdf(x) has no variable distribution parameters """
         noise = Noise('z', lambda x: np.exp(-x**2/2)/np.sqrt(2*np.pi), self.dzs)
-        self.assertEqual(noise.variable_parameters, {})
-        with self.assertRaises(ValueError):
+        self.assertEqual(noise.pdf_parameters, {})
+        with self.assertRaises(IonSimError):
             noise.probability_density(0., standard_deviation=2.)
-#=======
     def test_add_noise_to_matrix_function_matches_trapezoid(self):
         """A noisy matrix function equals the normalized trapezoid rule applied entrywise to p(x) f(z + x)."""
         a, b = np.array([[1, 2j], [0, 1]]), np.array([[0, 1], [1, 0]])
@@ -144,7 +162,6 @@ class TestNoise(unittest.TestCase):
                 noise = Noise.from_named_pdf('z', pdf_name, pdf_parameters, xs)
                 with self.assertRaises(IonSimError):
                     noise.average_function(lambda x: np.eye(2))
-#>>>>>>> main
 
 if __name__ == '__main__':
     unittest.main()

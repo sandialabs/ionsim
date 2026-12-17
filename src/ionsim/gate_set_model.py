@@ -487,8 +487,8 @@ class GateSetModel:
                 p(circuit) = sum_k w_k p(circuit | every noisy gate displaced by x_k),
             which is not a product of noise-averaged gates (that would describe the noise as Markovian).
 
-            - noise: an IonSim Noise object, . A grid that scales with the width (domain_scale_parameter or domain_scale_function) 
-                keeps the quadrature accurate as the width is fitted. 
+            - noise: Its variable pdf parameters (Noise.pdf_parameters, e.g. from Noise.from_named_pdf) become GST parameters. 
+                    A grid that scales with the width (domain_scale_parameter) keeps the quadrature accurate as the width is fitted. 
             - models: labels of the gates sharing the noise, e.g. ['Gxpi2:0', 'Gypi2:0'] (gates driven by the same laser).
                 Default: every gate with an argument named noise.parameter_name.
             - guess, bounds: initial guess and (lower, upper) bounds of the distribution's parameters, which become GST
@@ -525,7 +525,7 @@ class GateSetModel:
                 raise ValueError(f"Gate model(s) {lacking} have no argument named {argument!r} (the noise's parameter_name).")
 
         # Check for naming collisions 
-        pdf_parameters = list(noise.pdf_parameters) if noise.parameterized_pdf is not None else []
+        pdf_parameters = list(noise.pdf_parameters) 
         argument_names = [noise.argument_name(p) for p in pdf_parameters]
         collisions = [a for a in argument_names if any(a in names for names in self._model_parameter_names.values())]
         if collisions:

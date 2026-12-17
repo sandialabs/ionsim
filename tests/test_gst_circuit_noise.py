@@ -15,6 +15,7 @@ import numpy as np
 from scipy.linalg import block_diag
 
 from ionsim.noise import Noise
+from ionsim.ionsim_error import IonSimError
 from ionsim.process import Gate, Circuit
 from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis
@@ -44,36 +45,22 @@ class TestNoiseRealizations(unittest.TestCase):
         xs, weights = noise.realizations()
         np.testing.assert_allclose(xs, 0.1 * np.linspace(-5, 5, 21))
         self.assertAlmostEqual(weights.sum(), 1., places=14)
-        np.testing.assert_allclose(noise.weights(), weights)
+        np.testing.assert_allclose(noise.quadrature_weights(), weights)
         # weights are independent of the width for a scaled grid; the average is sum_k w_k f(x_k)
-        np.testing.assert_allclose(noise.weights(standard_deviation=0.3), weights, rtol=1e-12)
+        np.testing.assert_allclose(noise.quadrature_weights(standard_deviation=0.3), weights, rtol=1e-12)
         f = lambda x: np.array([[np.cos(x), x], [x**2, 1.]])
         np.testing.assert_allclose(noise.average_function(f), sum(w * f(x) for x, w in zip(xs, weights)), atol=1e-15)
         self.assertAlmostEqual(noise.average_function(lambda x: x**2, standard_deviation=0.3) / 0.3**2, 1., places=4)   # +-5 sigma grid
         self.assertAlmostEqual(noise.average_function(np.cos), np.exp(-0.1**2 / 2), places=6)
 
-    def test_domain_scale_function(self):
-        """ A Gaussian parameterized by its variance, with a grid scaled by sqrt(variance), has the same realizations as one
-            parameterized by its standard deviation """
-        def gaussian_by_variance(x, variance):
-            return np.exp(-x**2 / (2 * variance)) / np.sqrt(2 * np.pi * variance)
-        grid = np.linspace(-5, 5, 21)
-        by_variance = Noise.from_pdf('z', gaussian_by_variance, {'variance': 0.04}, grid, domain_scale_function=lambda variance: np.sqrt(variance))
-        by_sigma = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_scale_parameter='standard_deviation')
-        for a, b in zip(by_variance.realizations(), by_sigma.realizations()):
-            np.testing.assert_allclose(a, b, rtol=1e-12)
-        for a, b in zip(by_variance.realizations(variance=0.09), by_sigma.realizations(standard_deviation=0.3)):
-            np.testing.assert_allclose(a, b, rtol=1e-12)
-        self.assertAlmostEqual(by_variance.domain_scale(variance=0.09), 0.3, places=14)
-        self.assertIsNone(Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, grid).domain_scale())
-
-        with self.assertRaises(ValueError):         # both scale options
-            Noise.from_pdf('z', gaussian_by_variance, {'variance': 0.04}, grid, domain_scale_parameter='variance',
-                           domain_scale_function=np.sqrt)
-        with self.assertRaises(ValueError):         # arguments that are not pdf parameters
-            Noise.from_pdf('z', gaussian_by_variance, {'variance': 0.04}, grid, domain_scale_function=lambda sigma: sigma)
-        with self.assertRaises(ValueError):         # zero width
-            by_sigma.realizations(standard_deviation=0.)
+    def test_realizations_follow_the_width(self):
+        """ With domain_scale_parameter, the realizations at another width are the scaled grid with the same weights """
+        noise = gaussian_noise(0.2, 21, 5.)
+        xs, weights = noise.realizations(standard_deviation=0.3)
+        np.testing.assert_allclose(xs, 0.3 * np.linspace(-5, 5, 21), rtol=1e-14)
+        np.testing.assert_allclose(weights, noise.quadrature_weights(), rtol=1e-12)
+        with self.assertRaises(IonSimError):         # zero width
+            noise.realizations(standard_deviation=0.)
 
 
 class TestCircuitNoise(unittest.TestCase):

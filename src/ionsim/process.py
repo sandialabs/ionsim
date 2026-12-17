@@ -881,11 +881,9 @@ class Circuit_Process_Matrix_Function():
                     self._defaults[circuit_name] = param.default
 
         # Noise distribution parameters (circuit-level noise acting on at least one gate argument)
-        noise_acts = self.noise is not None and any(orig == self.noise.parameter_name for _, orig in self._param_map.values())
-        if noise_acts:
-            for pdf_parameter, value in self.noise.pdf_parameters.items():
-                if self.noise.parameterized_pdf is None:
-                    break
+        add_noise = self.noise is not None and any(orig == self.noise.parameter_name for _, orig in self._param_map.values())
+        if add_noise:
+            for pdf_parameter, value in self.noise.pdf_parameters.items():   # none for a plain pdf
                 default_name = self.noise.argument_name(pdf_parameter)
                 circuit_name = parameter_names.pop(default_name, default_name)
                 if circuit_name in self._parameters:

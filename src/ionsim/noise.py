@@ -8,15 +8,14 @@
 #***************************************************************************************************
 
 import numpy as np
-from dataclasses import dataclass, field
-from functools import wraps
+from dataclasses import dataclass
+from functools import partial, wraps
 from typing import Any, Callable
 import inspect
 
 from ionsim.custom_math import trapezoid_weights, weighted_sum
 from ionsim.custom_types import Vector
 from ionsim.ionsim_error import IonSimError
-from ionsim.custom_math import trapz_for_matrix
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 
 def _gaussian(x: float, standard_deviation: float, mean: float = 0):
@@ -51,141 +50,82 @@ class Noise:
     """A quasi-static fluctuation of a function parameter with a particular probability density function.
 
         - parameter_name: the fluctuating function parameter.
-        - probability_density_function: pdf(x) of the displacement x of the parameter.
-        - domain_arguments: quadrature grid of displacements (in units of the domain scale, if set; see below).
-        - pdf_parameters: named parameters of the distribution, e.g. {'standard_deviation': 0.1}, when the pdf is built from a
-            parameterized pdf (from_named_pdf or from_pdf). These can then be varied, e.g. as arguments of a circuit process
-            matrix function (named '<parameter_name>_noise_<pdf parameter>'), to compute sensitivities to the noise distribution.
-        - parameterized_pdf: pdf(x, **pdf_parameters).
-        - domain_scale_parameter: if set (e.g. 'standard_deviation'), domain_arguments are in units of this pdf parameter, so the
-            grid scales with the distribution's width as it is varied. Otherwise domain_arguments are absolute displacements.
-        - domain_scale_function: alternatively, a function of pdf parameters returning the domain scale, for distributions whose
-            width is not itself a pdf parameter, e.g. lambda variance: np.sqrt(variance) for a Gaussian parameterized by its
-            variance. It is called with the pdf parameters named in its signature. At most one of domain_scale_parameter and
-            domain_scale_function may be set.
+        - probability_density_function: pdf(x) of the displacement x of the parameter. To make parameters of the distribution
+            variable (e.g. a width fitted by GST), give the pdf as functools.partial(pdf, **pdf_parameters), as
+            from_named_pdf does: its keyword arguments are the pdf parameters (see pdf_parameters), and
+            probability_density(x, **pdf_parameters) evaluates the pdf at other values of them. Positional arguments of the
+            partial, and arguments left at their defaults, stay fixed. A plain function pdf(x) has no variable parameters.
+        - domain_arguments: quadrature grid of displacements, in units of the domain scale parameter if one is set.
+        - domain_scale_parameter: optional pdf parameter (e.g. 'standard_deviation') that domain_arguments are in units of, so
+            that the grid scales with the distribution's width as the width is varied. If None, domain_arguments are absolute
+            displacements.
 
-        Realizations: the quadrature grid defines a finite set of noise realizations, the displacements x_k, with weights
-        w_k proportional to pdf(x_k) times the trapezoid-rule weights of the grid, normalized to sum to 1 (so a grid that
-        truncates the distribution represents the distribution conditioned on the grid's range). See realizations().
-        noise.average_function(f) is the noise average of a function f of the displacement, sum_k w_k f(x_k), which approximates
-        the integral of pdf(x) f(x) dx.
+        Realizations: the grid defines a finite set of noise realizations, the displacements x_k (displacements()) with
+        weights w_k (quadrature_weights()) proportional to pdf(x_k) times the trapezoid-rule weights of the grid and normalized
+        to sum to 1 (so a grid that truncates the distribution represents the distribution conditioned on the grid's range).
+        average_function(f) is the noise average sum_k w_k f(x_k), which approximates the integral of pdf(x) f(x) dx.
     """
     parameter_name: str
     probability_density_function: Callable
     domain_arguments: Vector
-    pdf_parameters: dict = field(default_factory=dict)
-    parameterized_pdf: Callable | None = None
     domain_scale_parameter: str | None = None
-    domain_scale_function: Callable | None = None
 
     def __post_init__(self):
-        object.__setattr__(self, 'pdf_parameters', dict(self.pdf_parameters))
-        if self.domain_scale_parameter is not None and self.domain_scale_function is not None:
-            raise ValueError("Specify at most one of domain_scale_parameter and domain_scale_function.")
         if self.domain_scale_parameter is not None and self.domain_scale_parameter not in self.pdf_parameters:
-            raise ValueError(f"domain_scale_parameter {self.domain_scale_parameter!r} must be one of the pdf parameters "
-                             f"{list(self.pdf_parameters)}.")
-        if self.domain_scale_function is not None:
-            if not callable(self.domain_scale_function):
-                raise TypeError("domain_scale_function must be callable, e.g. lambda variance: np.sqrt(variance).")
-            arguments = list(inspect.signature(self.domain_scale_function).parameters)
-            unknown = [a for a in arguments if a not in self.pdf_parameters]
-            if unknown or not arguments:
-                raise ValueError(f"domain_scale_function must take pdf parameters {list(self.pdf_parameters)} as its arguments; "
-                                 f"its arguments are {arguments}.")
-            object.__setattr__(self, '_domain_scale_arguments', arguments)
+            raise IonSimError(f"domain_scale_parameter {self.domain_scale_parameter!r} must be one of the pdf parameters "
+                              f"{list(self.pdf_parameters)} (keyword arguments of a functools.partial pdf).")
 
     @classmethod
     def from_named_pdf(cls, parameter_name: str, pdf_name: str, pdf_parameters: dict[str, float],
-            domain_arguments: Vector, domain_scale_parameter: str | None = None, domain_scale_function: Callable | None = None):
+            domain_arguments: Vector, domain_scale_parameter: str | None = None):
         """Build noise for a function parameter from the name of its probability density function ('gaussian',
-            'exponential', 'box'), e.g. pdf_parameters = {'standard_deviation': 0.1}."""
+            'exponential', 'box'), e.g. pdf_parameters = {'standard_deviation': 0.1}. The pdf parameters given are variable."""
         if pdf_name not in _PROBABILITY_DENSITY_FUNCTIONS:
-            raise ValueError(f"Unknown pdf {pdf_name!r}; available: {list(_PROBABILITY_DENSITY_FUNCTIONS)}.")
-        return cls.from_pdf(parameter_name, _PROBABILITY_DENSITY_FUNCTIONS[pdf_name], pdf_parameters, domain_arguments,
-                            domain_scale_parameter, domain_scale_function)
+            raise IonSimError(f"Unknown pdf {pdf_name!r}; available: {list(_PROBABILITY_DENSITY_FUNCTIONS)}.")
+        pdf = partial(_PROBABILITY_DENSITY_FUNCTIONS[pdf_name], **pdf_parameters)
+        return cls(parameter_name, pdf, domain_arguments, domain_scale_parameter)
 
-    @classmethod
-    def from_pdf(cls, parameter_name: str, pdf: Callable, pdf_parameters: dict[str, float], domain_arguments: Vector,
-            domain_scale_parameter: str | None = None, domain_scale_function: Callable | None = None):
-        """Build noise from a parameterized probability density function pdf(x, **pdf_parameters), e.g.
-
-            def gaussian_by_variance(x, variance):
-                return np.exp(-x**2 / (2 * variance)) / np.sqrt(2 * np.pi * variance)
-            Noise.from_pdf('theta', gaussian_by_variance, {'variance': 1e-4}, np.linspace(-5, 5, 41),
-                           domain_scale_function=lambda variance: np.sqrt(variance))
-        """
-        pdf_parameters = dict(pdf_parameters)
-        parameterized_pdf = pdf
-        def pdf(x):
-            return parameterized_pdf(x, **pdf_parameters)
-        return cls(parameter_name, pdf, domain_arguments, pdf_parameters, parameterized_pdf, domain_scale_parameter,
-                   domain_scale_function)
+    @property
+    def pdf_parameters(self) -> dict[str, float]:
+        """{name: value} of the variable pdf parameters: the keyword arguments of a functools.partial pdf ({} otherwise)."""
+        pdf = self.probability_density_function
+        return dict(pdf.keywords) if isinstance(pdf, partial) else {}
 
     def argument_name(self, pdf_parameter: str) -> str:
         """Name of a pdf parameter as an argument of a function that varies it, e.g. 'theta_noise_standard_deviation'."""
         return f"{self.parameter_name}_noise_{pdf_parameter}"
 
-    @property
-    def variable_parameters(self) -> dict[str, float]:
-        """{argument name: value} of the pdf parameters that can be varied (empty if the pdf is not parameterized)."""
-        if self.parameterized_pdf is None:
-            return {}
-        return {self.argument_name(name): value for name, value in self.pdf_parameters.items()}
-
-    def _resolved_pdf_parameters(self, pdf_parameters: dict) -> dict:
-        if pdf_parameters and self.parameterized_pdf is None:
-            raise ValueError("This Noise has no parameterized pdf, so its pdf parameters cannot be varied; build it with "
-                             "Noise.from_named_pdf or Noise.from_pdf.")
+    def _check_pdf_parameters(self, pdf_parameters: dict):
         unknown = set(pdf_parameters) - set(self.pdf_parameters)
         if unknown:
-            raise ValueError(f"Unknown pdf parameter(s) {sorted(unknown)}; the pdf parameters are {list(self.pdf_parameters)}.")
-        return {**self.pdf_parameters, **pdf_parameters}
-
-    def domain_scale(self, **pdf_parameters) -> float | None:
-        """Scale of the quadrature grid (domain_scale_parameter's value or domain_scale_function's result), or None for an
-            absolute grid."""
-        if self.domain_scale_parameter is None and self.domain_scale_function is None:
-            return None
-        parameters = self._resolved_pdf_parameters(pdf_parameters)
-        if self.domain_scale_parameter is not None:
-            scale = parameters[self.domain_scale_parameter]
-        else:
-            scale = self.domain_scale_function(**{name: parameters[name] for name in self._domain_scale_arguments})
-        if not np.isfinite(scale) or scale <= 0.:
-            raise ValueError(f"The domain scale must be positive and finite; received {scale} at pdf parameters {parameters}. "
-                             f"(For a fitted width, bound it away from zero, e.g. bounds=(1e-4, 10.).)")
-        return float(scale)
-
-    def displacements(self, **pdf_parameters) -> np.ndarray:
-        """Quadrature grid of parameter displacements, x_k (scaled by the domain scale, if set)."""
-        scale = self.domain_scale(**pdf_parameters)
-        if scale is None:
-            self._resolved_pdf_parameters(pdf_parameters)        # validates the pdf parameter names
-            return np.asarray(self.domain_arguments, dtype=float)
-        return scale * np.asarray(self.domain_arguments, dtype=float)
-
-    def weights(self, **pdf_parameters) -> np.ndarray:
-        """Weights w_k of the realizations (see the class docstring): pdf(x_k) times the trapezoid-rule weights of the grid,
-            normalized to sum to 1."""
-        return self.quadrature_weights(**pdf_parameters)
-
-    def realizations(self, **pdf_parameters) -> tuple[np.ndarray, np.ndarray]:
-        """The noise realizations: (displacements x_k, weights w_k), optionally with different pdf parameter values. The noise
-            average of f is sum_k w_k f(x_k) (average_function); for quasistatic noise, every gate of a circuit takes the same
-            x_k in a shot."""
-        return self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters)
+            raise IonSimError(f"Unknown pdf parameter(s) {sorted(unknown)}; the variable pdf parameters are "
+                              f"{list(self.pdf_parameters)} (keyword arguments of a functools.partial pdf).")
 
     def probability_density(self, x: float, **pdf_parameters) -> float:
-        """Probability density of displacement x, optionally with different pdf parameter values."""
+        """Probability density of displacement x, optionally at other values of the pdf parameters."""
         if not pdf_parameters:
             return self.probability_density_function(x)
-        return self.parameterized_pdf(x, **self._resolved_pdf_parameters(pdf_parameters))
+        self._check_pdf_parameters(pdf_parameters)
+        pdf = self.probability_density_function
+        return pdf.func(x, *pdf.args, **{**pdf.keywords, **pdf_parameters})
+
+    def displacements(self, **pdf_parameters) -> np.ndarray:
+        """Quadrature grid of displacements x_k: domain_arguments, times the domain scale parameter's value if one is set,
+            optionally at other values of the pdf parameters."""
+        self._check_pdf_parameters(pdf_parameters)
+        xs = np.asarray(self.domain_arguments, dtype=float)
+        if self.domain_scale_parameter is None:
+            return xs
+        scale = {**self.pdf_parameters, **pdf_parameters}[self.domain_scale_parameter]
+        if not np.isfinite(scale) or scale <= 0.:
+            raise IonSimError(f"The domain scale {self.domain_scale_parameter!r} must be positive and finite; received {scale}. "
+                              f"(For a fitted width, bound it away from zero, e.g. bounds=(1e-4, 10.).)")
+        return scale * xs
 
     def quadrature_weights(self, **pdf_parameters) -> np.ndarray:
         """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the
-                displacements x_k (displacements(): the domain arguments, scaled by the domain scale if set), where p is the
-                probability density function, optionally with different pdf parameter values. Output weights are normalized. """
+                displacements x_k (displacements()), where p is the probability density function, optionally at other values
+                of the pdf parameters. Output weights are normalized. """
         xs = self.displacements(**pdf_parameters)
         weights = trapezoid_weights(xs)
         weights *= np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
@@ -195,11 +135,13 @@ class Noise:
             raise IonSimError('The probability density function of the noise is zero at every domain argument.')
         return weights / total
 
-    def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
-        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
-            Option to use different pdf parameter values. 
+    def realizations(self, **pdf_parameters) -> tuple[np.ndarray, np.ndarray]:
+        """The noise realizations: (displacements x_k, weights w_k), optionally at other values of the pdf parameters. The
+            noise average of f is sum_k w_k f(x_k); for quasistatic noise, every gate of a circuit takes the same x_k in a shot."""
+        return self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters)
 
-            Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory. """ 
+    def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
+        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k) optionally at other values of the pdf parameters.""" 
         xs, weights = self.realizations(**pdf_parameters)
         return weighted_sum(function, xs, weights)
 
@@ -210,7 +152,6 @@ class Noise:
             # Locate the named parameter in the arguments, either
             # keyword or positional, so that we can change it later.
             sig = inspect.signature(matrix_function)
-            signature = inspect.signature(matrix_function)
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
             if not self.parameter_name in bound.arguments:
