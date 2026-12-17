@@ -15,7 +15,8 @@ import numpy as np
 import yaml
 
 from ionsim.gst_circuit_planner import (GSTCircuitPlanner, information_dependences, information_shares,
-                                         information_weights)
+                                         information_weights, cramer_rao_bounds, FISHER_SYMMETRY_TOLERANCE)
+from ionsim.ionsim_error import IonSimError
 
 X, Y, IDLE = 'Gxpi2:0', 'Gypi2:0', 'idle'
 
@@ -106,6 +107,56 @@ class TestDuplicateCircuits(unittest.TestCase):
 
         # e.g. X(pi/2) X(pi/2) arises as fiducial pairs, fiducial + gate, and germ X(pi/2)^2, but is generated once
         self.assertEqual(sequences.count(tuple(planner.to_gst_sequence([X, X]))), 1)
+
+
+
+class TestFisherSymmetryCheck(unittest.TestCase):
+    """ cramer_rao_bounds (and the attribution functions, through the same scaled pseudo-inverse) accept a Fisher information
+        whose asymmetry and imaginary part are rounding error, and raise for larger ones """
+
+    def setUp(self):
+        rng = np.random.default_rng(5)
+        A = rng.standard_normal((5, 3))
+        self.theta = np.array([3e-3, 2., -40.])                          # parameters of very different magnitudes
+        self.fisher = (A.T @ A) / np.outer(np.abs(self.theta), np.abs(self.theta))
+        self.reference = cramer_rao_bounds(self.fisher, self.theta)
+        self.noise = rng.standard_normal((3, 3))
+
+    def perturbed(self, relative_size, imaginary=False):
+        """ the Fisher information plus an antisymmetric (or imaginary symmetric) perturbation of the given size relative to
+            the information in units of the parameters (where the check is made) """
+        D = np.outer(np.abs(self.theta), np.abs(self.theta))
+        J = self.fisher * D
+        E = (self.noise - self.noise.T) if not imaginary else 1j * (self.noise + self.noise.T)
+        E *= relative_size * np.linalg.norm(J) / np.linalg.norm(E)
+        return (J + E) / D
+
+    def test_rounding_level_deviations_are_accepted(self):
+        for imaginary in (False, True):
+            with self.subTest(imaginary=imaginary):
+                bounds = cramer_rao_bounds(self.perturbed(1e-12, imaginary), self.theta)
+                np.testing.assert_allclose(bounds, self.reference, rtol=1e-9)
+
+    def test_large_deviations_raise(self):
+        for imaginary in (False, True):
+            with self.subTest(imaginary=imaginary):
+                with self.assertRaises(IonSimError):
+                    cramer_rao_bounds(self.perturbed(100 * FISHER_SYMMETRY_TOLERANCE, imaginary), self.theta)
+        with self.assertRaises(IonSimError):
+            information_weights([self.perturbed(1e-3), self.fisher], self.theta)
+
+    def test_check_is_relative_to_the_scaled_information(self):
+        """ the same relative asymmetry is accepted or rejected whatever the parameters' units """
+        for factor in (1e-6, 1., 1e6):
+            with self.subTest(factor=factor):
+                theta = self.theta * factor                              # same parameters in other units
+                fisher = self.perturbed(1e-12) / factor**2
+                np.testing.assert_allclose(cramer_rao_bounds(fisher, theta), self.reference * factor, rtol=1e-9)
+
+    def test_zero_and_malformed_information(self):
+        self.assertTrue(np.all(np.isnan(cramer_rao_bounds(np.zeros((3, 3)), self.theta))))
+        with self.assertRaises(IonSimError):
+            cramer_rao_bounds(np.full((3, 3), np.nan), self.theta)
 
 
 if __name__ == '__main__':

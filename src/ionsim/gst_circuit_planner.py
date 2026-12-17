@@ -15,6 +15,40 @@ from ionsim.custom_math import finite_difference_derivatives
 from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 from ionsim.gate_set_model import GateSetModel, CIRCUIT_NOISE
 from ionsim.gst_circuit_parser import GstCircuit, GstGate, gst_gate_from_label
+from ionsim.ionsim_error import IonSimError
+
+
+FISHER_SYMMETRY_TOLERANCE = 1e-8   # largest relative asymmetry ||J - J^T||_F / ||J||_F (and imaginary part ||Im J||_F / ||J||_F)
+                                   # of a Fisher information matrix treated as rounding error; roundoff is ~1e-15
+
+
+def _check_real_and_symmetric(matrix: Matrix, tolerance: float | None = None) -> np.ndarray:
+    """ The real part of a Fisher information matrix, after checking that its imaginary part and its asymmetry are rounding
+        error: ||Im J||_F and ||J - J^T||_F at most tolerance (default FISHER_SYMMETRY_TOLERANCE) times ||J||_F. Raises an
+        IonSimError otherwise. The norms are taken of J in units of the parameters' magnitudes (as passed by
+        _scaled_pseudo_inverse), so the test does not depend on the parameters' units. """
+    if tolerance is None:
+        tolerance = FISHER_SYMMETRY_TOLERANCE
+    matrix = np.asarray(matrix)
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise IonSimError(f"Fisher information must be a square matrix, got shape {matrix.shape}.")
+    norm = np.linalg.norm(matrix)
+    if not np.isfinite(norm):
+        raise IonSimError("Fisher information contains non-finite entries (nan or inf).")
+    if norm == 0.:
+        return np.zeros(matrix.shape)
+    if np.iscomplexobj(matrix):
+        imaginary = np.linalg.norm(matrix.imag) / norm
+        if imaginary > tolerance:
+            raise IonSimError(f"Fisher information has a relative imaginary part ||Im J|| / ||J|| = {imaginary:.2e} > {tolerance:.0e}; "
+                              "it should be real.")
+        matrix = matrix.real
+    matrix = matrix.astype(float)
+    asymmetry = np.linalg.norm(matrix - matrix.T) / norm
+    if asymmetry > tolerance:
+        raise IonSimError(f"Fisher information is not symmetric: ||J - J^T|| / ||J|| = {asymmetry:.2e} > {tolerance:.0e} "
+                          "(J is the information in units of the parameters' magnitudes).")
+    return matrix
 
 
 def _scaled_pseudo_inverse(fisher_information: Matrix, theta: Vector, tolerance: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -23,9 +57,10 @@ def _scaled_pseudo_inverse(fisher_information: Matrix, theta: Vector, tolerance:
     theta = np.asarray(theta, dtype=float)
     scale = np.where(theta != 0., np.abs(theta), 1.)
     # Compute scaled FI: 
-    scaled = np.asarray(fisher_information, dtype=float) * np.outer(scale, scale)
+    scaled = np.asarray(fisher_information) * np.outer(scale, scale)
     # Symmetrize the Fisher matrix (remove errors from roundoff / precision from finite differences and numerically small imaginary parts) 
     # Fisher information matrix should be symmetric by definition, so this is an acceptable approximation/approach to mitigate precision/numerical error.  
+    scaled = _check_real_and_symmetric(scaled)
     scaled = (scaled + scaled.T) / 2.
     eigenvalues, eigenvectors = np.linalg.eigh(scaled)
     determined = eigenvalues > tolerance * max(eigenvalues.max(), 1e-300)
