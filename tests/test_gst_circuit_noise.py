@@ -48,9 +48,9 @@ class TestNoiseRealizations(unittest.TestCase):
         # weights are independent of the width for a scaled grid; the average is sum_k w_k f(x_k)
         np.testing.assert_allclose(noise.weights(standard_deviation=0.3), weights, rtol=1e-12)
         f = lambda x: np.array([[np.cos(x), x], [x**2, 1.]])
-        np.testing.assert_allclose(noise.average(f), sum(w * f(x) for x, w in zip(xs, weights)), atol=1e-15)
-        self.assertAlmostEqual(noise.average(lambda x: x**2, standard_deviation=0.3) / 0.3**2, 1., places=4)   # +-5 sigma grid
-        self.assertAlmostEqual(noise.average(np.cos), np.exp(-0.1**2 / 2), places=6)
+        np.testing.assert_allclose(noise.average_function(f), sum(w * f(x) for x, w in zip(xs, weights)), atol=1e-15)
+        self.assertAlmostEqual(noise.average_function(lambda x: x**2, standard_deviation=0.3) / 0.3**2, 1., places=4)   # +-5 sigma grid
+        self.assertAlmostEqual(noise.average_function(np.cos), np.exp(-0.1**2 / 2), places=6)
 
     def test_domain_scale_function(self):
         """ A Gaussian parameterized by its variance, with a grid scaled by sqrt(variance), has the same realizations as one

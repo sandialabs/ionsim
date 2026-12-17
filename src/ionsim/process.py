@@ -417,102 +417,6 @@ class Gate(Process):
 #         return cls.from_unitary_function(basis, unitary_function, *args, **kwargs)
 
 
-@dataclass(frozen=True, eq=False)
-class Circuit(Process):
-    """A quantum circuit (i.e., a series of gates) in a basis of states."""
-    gates: list[Gate]
-
-    @classmethod
-    def from_gates(cls, gates: list[Gate], noise: Noise | None = None):
-        """Build a circuit from a series of gates in the same basis."""
-        if any(gate.basis is not gates[0].basis for gate in gates):
-            raise IonSimError('All gates in a circuit must be in the same basis.')
-
-        if len(gates) == 0:
-            raise IonSimError(f"List of gates must not be empty, received: {gates}.")
-
-        deterministic = (noise is None) or all([noise.parameter_name not in gate.parameters for gate in gates])
-        if deterministic: 
-            process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
-            return cls(gates[0].basis, process_matrix, gates)
-
-        # The noise is quasi-static and shared by the whole circuit: for each noise value, every gate with the noisy
-        # parameter is evaluated at its base value plus that same offset, the gates are composed, and the circuit is
-        # averaged over the noise. 
-        assert noise is not None  # the deterministic case above covers noise=None
-        bindings: list[tuple[Callable, inspect.BoundArguments, float] | None] = []
-        for gate in gates:
-            if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
-                bound = inspect.signature(gate.process_matrix_function).bind(**gate.parameters)
-                bound.apply_defaults()
-                bindings.append((gate.process_matrix_function, bound, bound.arguments[noise.parameter_name]))
-            else:
-                bindings.append(None)
-
-        def circuit_process_matrix(delta: float) -> Matrix:
-            """The circuit's process matrix with the noisy parameter of each noisy gate offset by delta."""
-            process_matrix: Matrix | None = None
-            for gate, binding in zip(gates, bindings):
-                if binding is None:
-                    gate_process_matrix = gate.process_matrix
-                else:
-                    process_matrix_function, bound, base_value = binding
-                    bound.arguments[noise.parameter_name] = base_value + delta
-                    gate_process_matrix = process_matrix_function(*bound.args, **bound.kwargs)
-                # Gates are in chronological order, so later gates act on the left
-                process_matrix = gate_process_matrix if process_matrix is None else gate_process_matrix @ process_matrix
-            assert process_matrix is not None  # gates is not empty
-            return process_matrix
-
-        process_matrix = noise.average_function(circuit_process_matrix)
-        assert isinstance(process_matrix, np.ndarray)  # averaging matrices gives a matrix
-        return cls(gates[0].basis, process_matrix, gates)
-
-    def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
-        """ Computes a probability of observing an outcome when applying the circuit to a state. 
-            
-            Outcome is specified as a POVM projector operator, e.g. |0><0| 
-        
-        """ 
-        return predict_outcome_probability_from_process_matrix(initial_state, self.process_matrix, outcome_operator)
-
-    def predict_outcome_probabilities(self, initial_state: State, outcome_operators: list[Operator]) -> list[float]:
-        """ Computes a list of probabilities of observing outcomes when applying the circuit to a state. 
-            
-            Outcomes are specified as a list of projector operators, e.g. [|0><0|, |1><1|]. 
-        
-        """ 
-        outcome_probabilities = []
-        # It is more efficient to evaluate the circuit's action on the state ONCE and then loop over outcome operators. 
-
-        # Propagate the init state using the circuit 
-        propagated_state = initial_state.propagate_using_process_matrix(self.process_matrix) 
-
-        # Represent state and outcome operators in superket/superbra form 
-        for outcome_op in outcome_operators:
-            outcome_probabilities.append((outcome_op.superbra @ propagated_state.supervector).real) 
-
-        return np.array(outcome_probabilities)
-
-def _combine_process_matrices(process_matrices: list[Matrix]):
-    """Combine a series of process matrices (in chronological order) into a single process matrix for the whole circuit."""
-    if len(process_matrices) == 1:
-        return process_matrices[0]
-    else:
-        return np.linalg.multi_dot(process_matrices[::-1])
-
-
-def predict_outcome_probability_from_process_matrix(initial_state: State, process_matrix: Matrix, outcome_operator: Operator) -> float:
-    """ Predicts the outcome of a process matrix on a state after measurement/projection <==> outcome operator """   
-    propagated_state = initial_state.propagate_using_process_matrix(process_matrix)
-    return (outcome_operator.superbra @ propagated_state.supervector).real  
-
-def predict_outcome_probabilities_from_process_matrix(initial_state: State, process_matrix: Matrix, outcome_matrix: Matrix) -> Vector:
-    """ Predicts the probabilities of outcomes of a process matrix on a state after measurement/projection <==> outcome operator """   
-    propagated_state = initial_state.propagate_using_process_matrix(process_matrix)
-    return (outcome_matrix @ propagated_state.supervector).real  
-
-
 def _parse_projection_input(reduced_basis: StandardBasis | None=None, states_to_project: list[EnergyEigenstate] | None=None, 
                             levels_to_project: list[EnergyLevel] | None = None, full_basis: StandardBasis | None=None) -> tuple:
     """ Function to parse user input for projection information. """
@@ -624,6 +528,8 @@ class Circuit(Process):
 
             gate_labels / parameter_names: optional namespacing labels (one per gate) and shared parameter names for the
             circuit's process matrix function; see Circuit_Process_Matrix_Function.
+            Without gate_labels, the function's arguments are namespaced by gate function name; if different gate functions
+            share a name, the circuit has no process matrix function (process_matrix_function is None).
 
             noise: optional circuit-level quasistatic noise. The same displacement of noise.parameter_name is applied to every
             gate with a parameter of that name, and the circuit is averaged over the noise distribution. The circuit's process
@@ -652,27 +558,52 @@ class Circuit(Process):
         # Reverse gate function order by convention (last gate in original list is first gate to apply)
         gate_functions = gate_functions[::-1]
         labels = None if gate_labels is None else list(gate_labels)[::-1]
-        circuit_process_matrix_function = Circuit_Process_Matrix_Function(gate_functions, noise = None if deterministic else noise,
-                                                gate_labels = labels, parameter_names = parameter_names)
+        try:
+            circuit_process_matrix_function = Circuit_Process_Matrix_Function(gate_functions, noise = None if deterministic else noise,
+                                                    gate_labels = labels, parameter_names = parameter_names)
+        except ValueError:
+            if gate_labels is not None:
+                raise
+            # Without gate labels, arguments are namespaced by function name, which is ambiguous when different functions
+            # share a name (e.g. two gates from Gate.from_unitary_function(..., Unitary.R, ...)). The circuit then has no
+            # process matrix function; pass gate_labels to get one.
+            circuit_process_matrix_function = None
 
         if deterministic:
             process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
-        else:
-            # Circuit-level noise: the same displacement of the noisy parameter in every gate that takes it (each gate at its own
-            # parameter values), averaged over the noise distribution.
-            def displaced_circuit(darg):
-                matrices = []
-                for gate in gates:
-                    # TODO: Consider providing a list of gates that take in the quasistatic noise and add a check so that a same-name parameter in a non-quasitatic noise gate doesn't get used.  
-                    if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
-                        # by keyword, so the gate's parameter order need not match its function's signature
-                        arguments = dict(gate.parameters)
-                        arguments[noise.parameter_name] = arguments[noise.parameter_name] + darg
-                        matrices.append(gate.process_matrix_function(**arguments))
-                    else:
-                        matrices.append(gate.process_matrix)
-                return _combine_process_matrices(matrices)
-            process_matrix = noise.average(displaced_circuit)
+            return cls(gates[0].basis, process_matrix, gates, circuit_process_matrix_function)
+
+        # The noise is quasi-static and shared by the whole circuit: for each noise value, every gate with the noisy
+        # parameter is evaluated at its base value plus that same offset, the gates are composed, and the circuit is
+        # averaged over the noise. The product is accumulated gate by gate, so only a few process matrices are held at a time.
+        assert noise is not None  # the deterministic case above covers noise=None
+        bindings: list[tuple[Callable, inspect.BoundArguments, float] | None] = []
+        for gate in gates:
+            # TODO: Consider providing a list of gates that take in the quasistatic noise and add a check so that a same-name parameter in a non-quasitatic noise gate doesn't get used.  
+            if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
+                bound = inspect.signature(gate.process_matrix_function).bind(**gate.parameters)
+                bound.apply_defaults()
+                bindings.append((gate.process_matrix_function, bound, bound.arguments[noise.parameter_name]))
+            else:
+                bindings.append(None)
+
+        def circuit_process_matrix(delta: float) -> Matrix:
+            """The circuit's process matrix with the noisy parameter of each noisy gate offset by delta."""
+            process_matrix: Matrix | None = None
+            for gate, binding in zip(gates, bindings):
+                if binding is None:
+                    gate_process_matrix = gate.process_matrix
+                else:
+                    process_matrix_function, bound, base_value = binding
+                    bound.arguments[noise.parameter_name] = base_value + delta
+                    gate_process_matrix = process_matrix_function(*bound.args, **bound.kwargs)
+                # Gates are in chronological order, so later gates act on the left
+                process_matrix = gate_process_matrix if process_matrix is None else gate_process_matrix @ process_matrix
+            assert process_matrix is not None  # gates is not empty
+            return process_matrix
+
+        process_matrix = noise.average_function(circuit_process_matrix)
+        assert isinstance(process_matrix, np.ndarray)  # averaging matrices gives a matrix
         return cls(gates[0].basis, process_matrix, gates, circuit_process_matrix_function)
 
     def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
@@ -1077,7 +1008,7 @@ class Circuit_Process_Matrix_Function():
             for namespace in self._noisy_arguments:
                 displaced[namespace] = arguments[namespace] + darg
             return self._compose(displaced)
-        return self.noise.average(displaced_circuit, **pdf_parameters)
+        return self.noise.average_function(displaced_circuit, **pdf_parameters)
 
     def derivatives(self, function: Callable, wrt: list[str], order: int = 2, bounds: dict[str, tuple] | None = None,
                         evaluator_tolerance: float | None = None, relative_step: float | None = None,

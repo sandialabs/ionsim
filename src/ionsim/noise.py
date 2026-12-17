@@ -67,8 +67,8 @@ class Noise:
         Realizations: the quadrature grid defines a finite set of noise realizations, the displacements x_k, with weights
         w_k proportional to pdf(x_k) times the trapezoid-rule weights of the grid, normalized to sum to 1 (so a grid that
         truncates the distribution represents the distribution conditioned on the grid's range). See realizations().
-        noise.average(f) is the noise average of a function f of the displacement, sum_k w_k f(x_k), which approximates the
-        integral of pdf(x) f(x) dx.
+        noise.average_function(f) is the noise average of a function f of the displacement, sum_k w_k f(x_k), which approximates
+        the integral of pdf(x) f(x) dx.
     """
     parameter_name: str
     probability_density_function: Callable
@@ -168,23 +168,13 @@ class Noise:
     def weights(self, **pdf_parameters) -> np.ndarray:
         """Weights w_k of the realizations (see the class docstring): pdf(x_k) times the trapezoid-rule weights of the grid,
             normalized to sum to 1."""
-        return self.realizations(**pdf_parameters)[1]
+        return self.quadrature_weights(**pdf_parameters)
 
     def realizations(self, **pdf_parameters) -> tuple[np.ndarray, np.ndarray]:
         """The noise realizations: (displacements x_k, weights w_k), optionally with different pdf parameter values. The noise
-            average of f is sum_k w_k f(x_k); for quasistatic noise, every gate of a circuit takes the same x_k in a shot."""
-        xs = self.displacements(**pdf_parameters)
-        if xs.ndim != 1 or len(xs) < 2 or np.any(np.diff(xs) <= 0.):
-            raise ValueError("The quadrature grid (domain_arguments) must be a 1D increasing array of at least 2 points.")
-        trapezoid = np.zeros_like(xs)
-        trapezoid[:-1] += np.diff(xs) / 2.
-        trapezoid[1:] += np.diff(xs) / 2.
-        density = np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
-        weights = density * trapezoid
-        total = weights.sum()
-        if not np.isfinite(total) or total <= 0.:
-            raise ValueError(f"The pdf has no weight on the quadrature grid (total {total}); check domain_arguments and the pdf parameters.")
-        return xs, weights / total
+            average of f is sum_k w_k f(x_k) (average_function); for quasistatic noise, every gate of a circuit takes the same
+            x_k in a shot."""
+        return self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters)
 
     def probability_density(self, x: float, **pdf_parameters) -> float:
         """Probability density of displacement x, optionally with different pdf parameter values."""
@@ -192,29 +182,26 @@ class Noise:
             return self.probability_density_function(x)
         return self.parameterized_pdf(x, **self._resolved_pdf_parameters(pdf_parameters))
 
- #    def average(self, function_of_displacement: Callable, **pdf_parameters):
- #        """Noise average of function_of_displacement(x) (a scalar or array): sum_k w_k f(x_k) over the realizations, which
- #            approximates the integral of pdf(x) f(x) dx; optionally with different pdf parameter values (e.g.
- #            standard_deviation = 0.2)."""
- #        xs, weights = self.realizations(**pdf_parameters)
- #        ys = np.array([function_of_displacement(x) for x in xs])
- #        return np.tensordot(weights, ys, axes=1)
-
-    def quadrature_weights(self) -> np.ndarray:
+    def quadrature_weights(self, **pdf_parameters) -> np.ndarray:
         """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the
-                domain arguments x_k, where p is the probability density function. Output weights are normalized. """
-        weights = trapezoid_weights(self.domain_arguments)
-        weights *= np.array([self.probability_density_function(x) for x in self.domain_arguments])
+                displacements x_k (displacements(): the domain arguments, scaled by the domain scale if set), where p is the
+                probability density function, optionally with different pdf parameter values. Output weights are normalized. """
+        xs = self.displacements(**pdf_parameters)
+        weights = trapezoid_weights(xs)
+        weights *= np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
         # Normalize weights (after including the density, so that they sum to 1):
         total = weights.sum()
         if not total > NUMERICAL_EQUIVALENCE_THRESHOLD:
             raise IonSimError('The probability density function of the noise is zero at every domain argument.')
         return weights / total
 
-    def average_function(self, function: Callable[[float], Any]) -> np.ndarray | float | complex:
-        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the quadrature_weights w_k.
-            Returns output matching the function's output type. Weighted_sum function accumulates the sum to conserve memory.  """
-        return weighted_sum(function, self.domain_arguments, self.quadrature_weights()) 
+    def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
+        """ Average function(x) over the noisy variable x, sum_k w_k function(x_k), with the displacements x_k and
+            quadrature_weights w_k, optionally with different pdf parameter values (e.g. standard_deviation=0.2, which also
+            rescales the grid if domain_scale_parameter is set). Returns output matching the function's output type.
+            Weighted_sum function accumulates the sum to conserve memory.  """
+        xs, weights = self.realizations(**pdf_parameters)
+        return weighted_sum(function, xs, weights)
 
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""

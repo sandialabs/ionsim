@@ -86,12 +86,8 @@ class TestProcess(unittest.TestCase):
     def test_noisy_theta_gate_process_fidelity(self):
         """Test the process fidelity of the noisy theta gate."""
         fidelity = self.noisy_theta_gate.compute_process_fidelity(self.Sx.process_matrix)
- #<<<<<<< HEAD
- #        # analytic (1 + exp(-sigma^2/2)) / 2 = 0.97592490368; normalized realization weights (Noise.realizations) are 6.8e-9 from it
- #        self.assertAlmostEqual(fidelity, 0.9759249104808633, places=14)
- #=======
+        # analytic (1 + exp(-sigma^2/2)) / 2 = 0.97592490368; normalized quadrature weights are 6.8e-9 from it
         self.assertAlmostEqual(fidelity, 0.9759249104808635, places=14)
-#>>>>>>> main
 
     def test_extra_noisy_gate_process_fidelity(self):
         """Test the process fidelity of the extra noisy gate."""
@@ -125,8 +121,7 @@ class TestProcess(unittest.TestCase):
         initial_state = State.from_coefficients(self.basis, [1., 0., 0., 0.]) 
 
         outcome_probability = ramsey.predict_outcome_probabilities(initial_state, [outcome_operator]) 
-#<<<<<<< HEAD
-        self.assertAlmostEqual(outcome_probability[0], 0.9530090408324356, places = 10)
+        self.assertAlmostEqual(outcome_probability[0], 0.9530090408324354, places = 10)
 
     def test_circuit_process_matrix_functions(self):
         """ Test the process matrix function of a circuit and derivatives of probability outcomes """ 
@@ -283,7 +278,9 @@ class TestProcess(unittest.TestCase):
         P, jacobian, hessian = function.derivatives(probability, wrt=['R__theta', name], **{'R__phi': 0., 'R__theta': theta, name: sigma})
 
         decay = np.exp(-sigma**2/2)
-        self.assertAlmostEqual(P, (1 - np.cos(theta)*decay)/2, places=12)
+        # places=11: Noise.average_function (custom_math.weighted_sum) skips realizations with weight < 1e-12, here the tails
+        # beyond ~7 sigma of the +-8 sigma grid, which moves P by ~2e-12
+        self.assertAlmostEqual(P, (1 - np.cos(theta)*decay)/2, places=11)
         self.assertAlmostEqual(jacobian[name], sigma*np.cos(theta)*decay/2, places=9)
         self.assertAlmostEqual(jacobian['R__theta'], np.sin(theta)*decay/2, places=9)
         self.assertAlmostEqual(hessian[name][name], np.cos(theta)*decay*(1 - sigma**2)/2, places=6)
@@ -338,7 +335,7 @@ class TestProcess(unittest.TestCase):
         np.testing.assert_allclose(gate.process_matrix, reference.process_matrix, atol=1e-12)
 
         noisy = Gate.from_lindbladian_function(basis, lindbladian, duration, {'rabi_rate': rabi_rate}, noise=noise, lindbladian_time_independent=True)
-        averaged = noise.average(lambda x: Gate.from_lindbladian(basis, lindbladian(rabi_rate + x), duration, lindbladian_time_independent=True).process_matrix)
+        averaged = noise.average_function(lambda x: Gate.from_lindbladian(basis, lindbladian(rabi_rate + x), duration, lindbladian_time_independent=True).process_matrix)
         np.testing.assert_allclose(noisy.process_matrix, averaged, atol=1e-12)
         # rotation-angle noise sigma_theta = 2 pi 1e3 * 1e-6 = 6.3e-3 rad dephases by ~sigma_theta^2 / 2 ~ 2e-5 (normalized weights;
         # unnormalized trapezoid weights on +-4 sigma also lost 6e-5 of the weight)
@@ -348,8 +345,6 @@ class TestProcess(unittest.TestCase):
         h_reference = Gate.from_hamiltonian(basis, hamiltonian(rabi_rate), duration)
         np.testing.assert_allclose(h_gate.process_matrix, h_reference.process_matrix, atol=1e-10)
         np.testing.assert_allclose(h_gate.process_matrix, gate.process_matrix, atol=1e-6)   # same unitary dynamics
-#=======
-        self.assertAlmostEqual(outcome_probability[0], 0.9530090408324354, places = 10)
 
     def test_circuit_noise_is_shared_by_gates(self):
         """Circuit noise offsets every noisy gate by the same value, then averages the composed circuit
@@ -446,7 +441,6 @@ class TestProcess(unittest.TestCase):
         finally:
             tracemalloc.stop()
         self.assertLess(peak, 10 * matrix_size)
-#>>>>>>> main
 
     def test_pauli_transfer_matrix_computations(self):
         noisy_gate = self.noisy_phi_gate
