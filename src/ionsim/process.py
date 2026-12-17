@@ -19,7 +19,6 @@ from functools import reduce, wraps
 import itertools
 from icecream import ic
 
-from ionsim.custom_math import trapz_for_matrix
 from ionsim.custom_types import Vector, Matrix, as_dense_matrix
 from ionsim.energy_level import EnergyLevel, EnergyEigenstate
 from ionsim.noise import Noise
@@ -44,6 +43,28 @@ class Process(ABC):
     def compute_process_fidelity(self, target_process_matrix: Matrix):
         """Compute the process fidelity with respect to a target process matrix T: Re Tr(T^dagger S)/d^2"""
         return np.vdot(target_process_matrix, self.process_matrix).real/len(self.process_matrix)
+
+    def compute_basis_state_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of finding the system in each state self.basis after applying the process to initial_state. 
+            Uses a default initial register state of all atoms in the |0> state if initial_state = None.
+
+            result[j] is the probability of basis.states[j] after the circuit acting on initial_state. 
+        """ 
+        if not isinstance(self.basis, StandardBasis):
+            raise IonSimError(f'Basis-state probabilities need a process in a StandardBasis, not a {type(self.basis).__name__}.')
+        if initial_state is None:
+            initial_state = State.from_coefficients(self.basis, np.eye(len(self.basis.vectors))[0])
+        elif initial_state.basis is not self.basis:
+            raise IonSimError('The initial state must be in the same basis as the process.')
+        final_state = initial_state.propagate_using_process_matrix(self.process_matrix)
+        return np.real(np.diag(final_state.density_matrix))
+
+    def compute_qubit_outcome_probabilities(self, initial_state: State | None = None) -> Vector: 
+        """ Probabilities of each computational-basis outcome of a register of qubits after applying the process.
+            Every degree of freedom of the (StandardBasis) basis must have two energy levels.  """ 
+        if not self.basis.is_qubit_basis:
+          raise IonSimError(f'Basis must be a qubit basis.') 
+        return self.compute_basis_state_probabilities(initial_state)
 
 @dataclass(frozen=True, eq=False)
 class Gate(Process):
@@ -393,26 +414,37 @@ class Circuit(Process):
         if deterministic: 
             process_matrix = _combine_process_matrices([gate.process_matrix for gate in gates])
             return cls(gates[0].basis, process_matrix, gates)
-        pmats_list = []
 
+        # The noise is quasi-static and shared by the whole circuit: for each noise value, every gate with the noisy
+        # parameter is evaluated at its base value plus that same offset, the gates are composed, and the circuit is
+        # averaged over the noise. 
+        assert noise is not None  # the deterministic case above covers noise=None
+        bindings: list[tuple[Callable, inspect.BoundArguments, float] | None] = []
         for gate in gates:
             if gate.process_matrix_function is not None and noise.parameter_name in gate.parameters:
-                sig = inspect.signature(gate.process_matrix_function)
-                bound = sig.bind(**gate.parameters)
+                bound = inspect.signature(gate.process_matrix_function).bind(**gate.parameters)
                 bound.apply_defaults()
-                base_value = bound.arguments[noise.parameter_name]
-                pmats = []
-                for darg in noise.domain_arguments:
-                    bound.arguments[noise.parameter_name] = base_value + darg
-                    pmats.append(gate.process_matrix_function(*bound.args, **bound.kwargs))
+                bindings.append((gate.process_matrix_function, bound, bound.arguments[noise.parameter_name]))
             else:
-                pmats = [gate.process_matrix for darg in noise.domain_arguments]
-            pmats_list.append(pmats)
-        new_pmats_list = [[pmats[i] for pmats in pmats_list] for i in range(len(pmats_list[0]))]
-        process_mats = [_combine_process_matrices(ps) for ps in new_pmats_list]
-        probs = [noise.probability_density_function(darg) for darg in noise.domain_arguments]
-        ys = np.array([p * chi for p, chi in zip(probs, process_mats)])
-        process_matrix = trapz_for_matrix(ys, noise.domain_arguments) 
+                bindings.append(None)
+
+        def circuit_process_matrix(delta: float) -> Matrix:
+            """The circuit's process matrix with the noisy parameter of each noisy gate offset by delta."""
+            process_matrix: Matrix | None = None
+            for gate, binding in zip(gates, bindings):
+                if binding is None:
+                    gate_process_matrix = gate.process_matrix
+                else:
+                    process_matrix_function, bound, base_value = binding
+                    bound.arguments[noise.parameter_name] = base_value + delta
+                    gate_process_matrix = process_matrix_function(*bound.args, **bound.kwargs)
+                # Gates are in chronological order, so later gates act on the left
+                process_matrix = gate_process_matrix if process_matrix is None else gate_process_matrix @ process_matrix
+            assert process_matrix is not None  # gates is not empty
+            return process_matrix
+
+        process_matrix = noise.average_function(circuit_process_matrix)
+        assert isinstance(process_matrix, np.ndarray)  # averaging matrices gives a matrix
         return cls(gates[0].basis, process_matrix, gates)
 
     def predict_outcome_probability(self, initial_state: State, outcome_operator: Operator) -> float:
