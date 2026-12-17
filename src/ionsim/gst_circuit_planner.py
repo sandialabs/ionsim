@@ -199,9 +199,6 @@ class GSTCircuitPlanner:
             else:
                 germs = []
 
-        # Set mode --> either standard (gate model agnostic) or gate-model optimized
-        self.mode = 'standard'
-
         # Models and parameters (optional, used for sensitivity / Fisher information analysis)
         if gate_models is not None:
             raise TypeError("gate_models was replaced by gate_set_model = GateSetModel(prep_state_model, POVM_effect_models, gate_models), "
@@ -222,9 +219,6 @@ class GSTCircuitPlanner:
         # Powers of each germ: self.germ_powers as given (a list for every germ, or a dictionary per germ with canonical keys),
         # and self.germ_powers_by_germ, the list of powers of each germ in self.germs
         self.germ_powers, self.germ_powers_by_germ = self._organize_germ_powers(germ_powers)
-
-        if self.mode == 'optimized':
-            raise NotImplementedError("Optimized germ selection is not currently available.")
 
 
     @staticmethod
@@ -660,8 +654,8 @@ class GSTCircuitPlanner:
             - parameter_values: point of evaluation (vector or dictionary; unlisted parameters use their initial guesses).
             - N_shots: number of shots; defaults to the circuit's measurement data counts.
 
-            Returns (dictionary {(name_i, name_j): I_ij} over the parameters the circuit depends on, full matrix in the order of
-            self.gate_set_model.parameter_names)
+            Returns a dictionary {(name_i, name_j): I_ij} over the parameters the circuit depends on and the full matrix in the order of
+                self.gate_set_model.parameter_names.
         """
         gate_set_model = self._require_gate_set_model()
         names = gate_set_model.parameter_names
@@ -680,23 +674,20 @@ class GSTCircuitPlanner:
 
     def compute_design_fisher_information(self, gst_circuits: list[GstCircuit], parameter_values: Vector | dict | None=None,
                                             N_shots: int | None=None, include_hessian: bool=False) -> tuple[dict, dict]:
-        """ compute_circuit_fisher_information() for each circuit (including the empty circuit, which is informative about SPAM),
-            keyed by the circuit's expanded gate sequence.
-
-            Returns (Fisher information dictionaries, Fisher information matrices)
+        """ Computes the Fisher information matrices for each circuit in the design (list of circuits).
+            Returns (Fisher information as a dictionary, Fisher information as a matrix)
         """
-        fisher_information = {}
+        fisher_information_as_dict = {}
         fisher_information_matrices = {}
         for circ in gst_circuits:
             key = tuple(circ.expanded_gates)
-            fisher_information[key], fisher_information_matrices[key] = self.compute_circuit_fisher_information(
+            fisher_information_as_dict[key], fisher_information_matrices[key] = self.compute_circuit_fisher_information(
                 circ, parameter_values, N_shots=N_shots, include_hessian=include_hessian)
-        return fisher_information, fisher_information_matrices
+        return fisher_information_as_dict, fisher_information_matrices
 
     def compute_design_eigenvalues_and_inverse_fisher_matrix(self, fisher_information_matrices: dict) -> tuple[dict, dict]:
-        """ Compute eigenvalues of the Fisher information matrix accumulated over the design, circuit by circuit, and its inverse
-            (the Cramer-Rao bound on the covariance of the parameter estimates). The inverse is None while the accumulated
-            matrix is singular (not yet every parameter is informed by the circuits so far). """
+        """ Compute eigenvalues of the Fisher information matrix accumulated over the design (sum over circuits) and its inverse
+            The inverse is None while the accumulated matrix is singular. """
         eigenvalues = {}
         inverse_Fisher_infos = {}
         I_accumulated = None
@@ -716,16 +707,15 @@ class GSTCircuitPlanner:
 
     def compute_fisher_information_matrices(self, gst_circuits: list[GstCircuit], parameter_values: Vector | dict | None=None,
                                             N_shots: int | None=None) -> np.ndarray:
-        """ Fisher information matrix of each circuit, as an array (n_circuits, n_parameters, n_parameters) in the order of
-            gst_circuits and of self.gate_set_model.parameter_names (repeated circuits keep their own entries).
+        """ Fisher information matrix of each circuit, as a 3D array (n_circuits, n_parameters, n_parameters) in the order of
+            gst_circuits and of self.gate_set_model.parameter_names.
 
                 I_ij = N sum_k (dp_k/dtheta_i)(dp_k/dtheta_j) / p_k
 
             The same quantity as compute_circuit_fisher_information, computed for all the circuits together from the outcome
             probabilities of the GST likelihood (gate_set_tomography.predict_circuit_probabilities: exact gate models, with the
             circuit-noise average if any, and runs of a repeated gate composed as matrix powers), differentiated by finite
-            differences in every parameter (finite_difference_derivatives: steps sized by the planner's evaluator_tolerance,
-            one-sided at the parameter bounds). Each finite-difference step evaluates every circuit once, so the cost grows with
+            differences in every parameter. Each finite-difference step evaluates every circuit once, so the cost grows with
             the number of parameters rather than the number of gates in the circuits; for many or long circuits this is much
             faster than compute_design_fisher_information.
 
