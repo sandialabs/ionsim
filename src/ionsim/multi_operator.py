@@ -177,7 +177,7 @@ class MultiOperator():
         entries = [(np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros(0, dtype=complex), np.zeros(0), np.zeros(0, dtype=int))]
         for k, (matrix, rate, _) in enumerate(self.terms):
             coo = coo_matrix(matrix)
-            rates = np.zeros(coo.nnz) if rate is None else np.asarray(rate[coo.row, coo.col]).ravel()
+            rates = np.zeros(coo.nnz) if (rate is None or coo.nnz == 0) else np.asarray(rate[coo.row, coo.col]).ravel()
             entries.append((coo.row, coo.col, coo.data, rates, np.full(coo.nnz, k)))
         rows, columns, strengths, rates, term_indices = [np.concatenate(column) for column in zip(*entries)]
 

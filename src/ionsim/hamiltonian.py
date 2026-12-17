@@ -99,9 +99,9 @@ class Hamiltonian(MultiOperator):
         """Evolve a wavefunction by solving the time-dependent Schrodinger equation, with H(t) psi computed by right_multiply_by()."""
         assert(self.size == len(initial_wavefunction))
         import time
-        #from icecream import ic
+        from icecream import ic
         start = time.perf_counter()
         result = solve_time_evolution_equation(self.get_matrix, initial_wavefunction, duration, time_evals, apply=self.right_multiply_by, **kwargs)
         end = time.perf_counter()
-        #ic(f'Evolving wavefunction took {end-start} seconds.')
+        ic(f'Evolving wavefunction took {end-start} seconds.')
         return result

@@ -39,7 +39,7 @@ def E1_1Q(prob_false_bright:float, prob_false_dark: float):
     return M
 
 
-class TestGST(unittest.TestCase):
+class TestLinearGST(unittest.TestCase):
 
     def setUp(self):
         """Set up the gst circuits for analysis. This set up tests the circuit planner and parsing."""

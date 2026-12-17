@@ -219,6 +219,7 @@ class Gate(Process):
             levels_to_project: list[EnergyLevel] | None=None,
             lindbladian_commutes_at_later_times: bool = False, 
             ode_solver: str = 'odeintz',
+            lindbladian_time_independent: bool | None = None,
             **ode_solver_kwargs):
         """ Build a gate using either the matrix-exponentiated Lindbladian or by solving the Lindblad master equation for a complete set of initial states.
         
@@ -230,6 +231,9 @@ class Gate(Process):
                 config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL states, and by solving the master equation otherwise.
             - lindbladian_commutes_at_later_times=True builds the gate from exp(integral of L(t) dt). It is never the default, since the
                 commutation is not checked.
+            - lindbladian_time_independent: None (default) decides by Lindbladian.is_time_independent and the size cap above.
+                True builds the gate from exp(L(0) duration) whatever the basis size (as the GST gate models expect; not checked,
+                and not combined with tracing out, which raises). False never uses the matrix exponential.
         """
         # TODO: Include tracing out DOF functionality 
         if dofs_to_trace_out is not None:
@@ -243,40 +247,22 @@ class Gate(Process):
         # to each initial state. When tracing out, the default is d(d+1)/2 solves on the reduced space, which is cheaper
         # than the exponential of the N^2 x N^2 Lindbladian.
         # The matrix exponential and quad_vec need dense matrices, and a sparse Lindbladian gives sparse ones.
-        if dofs_to_trace_out is None and lindbladian.is_time_independent and len(basis.states) <= config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL:
+        if lindbladian_time_independent is None:
+            use_exponential = (dofs_to_trace_out is None and lindbladian.is_time_independent
+                               and len(basis.states) <= config.MAX_STATES_FOR_DEFAULT_LINDBLADIAN_EXPONENTIAL)
+        elif lindbladian_time_independent:
+            if dofs_to_trace_out is not None:
+                raise IonSimError("lindbladian_time_independent=True cannot be combined with dofs_to_trace_out; leave it None to "
+                                  "trace out by solving the master equation.")
+            use_exponential = True
+        else:
+            use_exponential = False
+        if use_exponential:
             propagator = scipy.linalg.expm(as_dense_matrix(lindbladian.get_matrix(0), warn=False) * duration)
         elif lindbladian_commutes_at_later_times:
             L_integral, err = quad_vec(lambda t: as_dense_matrix(lindbladian.get_matrix(t), warn=False), 0., duration)
             propagator = scipy.linalg.expm(L_integral)
         else:
- #<<<<<<< HEAD
- #            # For general lindbladian, time-evolve each |i><j| and then reconstruct process matrix from all d^2 combinations.
- #            # 1. Create initial density matrices |i><j| for all i,j in the d-dimensional Hilbert space. 
- #            # 2. Forming |i><j| gives you 1 of the d^2 columns of the process matrix. 
- #
- #            process_matrix_columns = []
- #            # When projecting, loop over all vectors in the total basis and then skip the ones that will be zero, i.e. set those cols = zero and skip evolution.   
- #                # Projection does this redundantly by setting the appropriate parts to zero. But skipping t-evolution saves substantially on computation.
- #            for i, vector in enumerate(basis.vectors):
- #                for j, vector_p in enumerate(basis.vectors):
- #                    if projection and ((i in unwanted_state_indices) or (j in unwanted_state_indices)):
- #                        # Skip pure non-computational basis states, e.g. Rydberg or Raman states  
- #                        continue
- #
- #                    # Necessary to do |vector_p > <vector| to get correct basis ordering after projection  
- #                    initial_state = State.from_density_matrix(basis, np.outer(vector_p, vector))
- #                    if 'time_evals' in ode_solver_kwargs:
- #                        states = initial_state.propagate_using_master_equation(lindbladian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
- #                        final_state = states[-1]
- #                    else:
- #                        final_state = initial_state.propagate_using_master_equation(lindbladian, duration, ode_solver=ode_solver, **ode_solver_kwargs)
- #
- #                    if projection: 
- #                        final_state = final_state.project_out_states(states_to_project, reduced_basis) 
- #                    # Supervector of final state gives you 1 column of the process matrix  
- #                    process_matrix_columns.append(final_state.supervector) 
- #    
- #            process_matrix = np.array(process_matrix_columns).T # tranpose ensures column behavior  
             propagator = None
 
         # Without tracing out, a matrix-exponentiated propagator is the projection of the process matrix onto the computational states.
@@ -328,14 +314,16 @@ class Gate(Process):
 
     @classmethod
     def from_lindbladian_function(cls, basis: StandardBasis, lindbladian_function: Callable, duration: float,  
-            parameters: dict[str, float], noise: Noise | None = None, lindbladian_commutes_at_later_times: bool = False):
-        """ Build a gate from a hamiltonian function and its arguments."""
+            parameters: dict[str, float], noise: Noise | None = None, lindbladian_commutes_at_later_times: bool = False,
+            lindbladian_time_independent: bool | None = None):
+        """ Build a gate from a lindbladian function and its arguments."""
         parameter_names = list(parameters.keys())
 
         @wraps(lindbladian_function)
         def process_matrix_function(*args, **kwargs):
             gate = cls.from_lindbladian(basis, lindbladian_function(*args, **kwargs), duration,
-                                        lindbladian_commutes_at_later_times=lindbladian_commutes_at_later_times)
+                                        lindbladian_commutes_at_later_times=lindbladian_commutes_at_later_times,
+                                        lindbladian_time_independent=lindbladian_time_independent)
             return gate.process_matrix
 
         if noise is not None and noise.parameter_name in parameter_names:

@@ -40,12 +40,6 @@ class OperatorElement(ABC):
     row_state: EnergyEigenstate # e.g. corresponds to the row index (upper state) of the non-zero element of a raising operator
     strength: float | complex 
 
-    # TODO: review this, is this check necessary? 
-    # TODO: Remove or change to machine precision; this is not intended behavior and leads to bugs / normalization issues  
- #    def __post_init__(self):
- #        if np.abs(self.strength) < SMALLEST_ENERGY_SCALE : 
- #            raise ValueError(f"Invalid matrix element from small strength: {self.strength}. Element must contain a non-zero strength value.")
-
 
 @dataclass(frozen=True, eq=False)
 class Coupling(OperatorElement):
@@ -53,7 +47,6 @@ class Coupling(OperatorElement):
     oscillation_rate: float # provides w in the phase factor exp[-i w t]
 
     def __post_init__(self):
-        #super().__post_init__()
         if self.row_state.name == self.column_state.name: # or check equality between states? not currently allowed 
           raise IonSimError('Coupling must entail different row and column state to represent an off-diagonal element.')
 
@@ -80,7 +73,6 @@ class EnergyShift(OperatorElement):
         return cls(row_state = state, column_state = state, strength = shift_strength) 
 
     def __post_init__(self):
-        #super().__post_init__()
         # Checks that user is using this functionality for diagonal elements only  
         if self.row_state.name != self.column_state.name: # or check equality between state objects? not currently allowed 
           raise IonSimError('Energy Shift must use same row and column state to represent a diagonal element.')
@@ -93,18 +85,7 @@ class Operator(ABC):
     elements: list[OperatorElement]
     modulation_function: Callable | None=None
 
-#<<<<<<< HEAD
- #    def __post_init__(self):
- #        # Checks that all elements have non-zero strength compared to the smallest energy scale  
- #        #if any(np.abs(element.strength) < SMALLEST_ENERGY_SCALE for element in self.elements):
- #        # TODO: Consider changing to NUMERICAL THRESHOLD 
- #        if all(np.abs(element.strength) < NUMERICAL_EQUIVALENCE_THRESHOLD for element in self.elements):
- #            raise IonSimError("Invalid matrix element. Element must contain a non-zero strength value.")
-#=======
     def __post_init__(self):
-        # Checks that all elements have non-zero strength compared to the smallest energy scale
-        if any(np.abs(element.strength) < SMALLEST_ENERGY_SCALE for element in self.elements):
-            raise IonSimError("Invalid matrix element. Element must contain a non-zero strength value.")
         self._check_for_duplicate_elements()
 
     def _check_for_duplicate_elements(self):
@@ -116,7 +97,6 @@ class Operator(ABC):
                 raise IonSimError(f'{type(self).__name__} has more than one element at row state {element.row_state.name} and '
                                   f'column state {element.column_state.name}; combine them into one element.')
             seen.add(position)
-#>>>>>>> main
 
     @classmethod
     @abstractmethod
@@ -143,12 +123,7 @@ class Operator(ABC):
         rows, cols = static_coupling_matrix.nonzero()
         nonzero_diagonal = any(rows == cols)
         nonzero_offdiagonal = not all(rows == cols) 
-        # Check that input static_matrix operator is purely off-diagonal
- #        has_nan = np.any(np.isnan(static_matrix))
- #        if has_nan:
- #            raise ValueError(f"Static matrix input has NAN values, received {static_matrix}.")
         assert not nonzero_diagonal, 'Error: Matrix input should be purely off-diagonal to correspond with oscillation rate input. Dense matrix input with oscillation rate is ambiguous.'
-        
         rate = csr_matrix(([oscillation_rate for _ in rows], (rows, cols)), shape=static_coupling_matrix.shape)
         return static_coupling_matrix, rate
 
@@ -157,21 +132,17 @@ class Operator(ABC):
         """ Builds and return list of Couplings from the matrix representation of a static operator acting on some DoFs in the basis. """
         rows, columns = coupling_matrix.nonzero()
         indices_list = [(row, column) for row, column in zip(rows, columns)]
-        #included_indices = []
         couplings = []
         for row, column in indices_list:
             assert row != column, 'Input error: Input should be a purely off-diagonal matrix.' 
             row_state, column_state = basis.states[row], basis.states[column]
-            #if (column,row) not in included_indices:
-
-            # Only include coupling if its stength is above the threshold energy scale 
-            #if np.abs(coupling_matrix[row, column]) > SMALLEST_ENERGY_SCALE: 
-            coupling = Coupling(row_state = row_state, column_state = column_state, strength = coupling_matrix[row, column], oscillation_rate = rate[row, column])
-            couplings.append(coupling)
-            #included_indices.append((row, column))
+            # Keep every nonzero element: no energy threshold here (see Operator.__post_init__). Explicitly stored zeros of a
+            # sparse input are skipped.
+            if coupling_matrix[row, column] != 0:
+                coupling = Coupling(row_state = row_state, column_state = column_state, strength = coupling_matrix[row, column], oscillation_rate = rate[row, column])
+                couplings.append(coupling)
             if column == row:
                 raise IonSimError('Diagonal elements of oscillating (coupling) operators are not currently allowed.')
-
         return couplings
 
     @staticmethod
@@ -205,9 +176,9 @@ class Operator(ABC):
         # Assumes diagonal elements sorted order matches the sorted order of basis states in basis. 
         matrix_elements = []
         for i, value in enumerate(diagonal_elements):
-            #if np.abs(value) > SMALLEST_ENERGY_SCALE : 
-            matrix_element = EnergyShift.from_state(basis.states[i], value)
-            matrix_elements.append(matrix_element)
+            if value != 0:    
+                matrix_element = EnergyShift.from_state(basis.states[i], value)
+                matrix_elements.append(matrix_element)
               
         return matrix_elements 
  
@@ -225,7 +196,7 @@ class EnergyShiftOperator(Operator):
     """A diagonal quantum operator in a basis of energy eigenstates, representing energy shifts."""
 
     def __post_init__(self):
-        #super().__post_init__()
+        super().__post_init__()
         self._check_all_elements_are_energy_shifts()
 
     def _check_all_elements_are_energy_shifts(self):
@@ -275,7 +246,7 @@ class CouplingOperator(Operator):
     """An off-diagonal quantum operator in a basis of energy eigenstates."""
 
     def __post_init__(self):
-        #super().__post_init__()
+        super().__post_init__()
         self._check_for_one_oscillation_rate() # should use inherited method 
         self._check_all_elements_are_couplings()
 
@@ -304,24 +275,13 @@ class CouplingOperator(Operator):
     def rate_matrix(self):
         """The sparse-matrix representation of the oscillation rate matrix."""
         size = len(self.basis.vectors)
-        matrices = []
-        for coupling in self.couplings:
-            row = self.basis.states.index(coupling.row_state)
-            column = self.basis.states.index(coupling.column_state)
-            matrices.append(csr_matrix(([coupling.oscillation_rate], ([row], [column])), shape=(size, size)))
-        return np.sum(matrices)
+        return _sparse_matrix_from_elements(self.basis, self.couplings, size, value='oscillation_rate')
 
     @property
     def static_matrix(self):
         """The sparse-matrix representation of the coupling operator with its time-dependent phase factor set equal to one."""
         size = len(self.basis.vectors)
-        matrices = []
-        # This loop works correctly if the coupling matrix is filled with unique coupling elements. 
-        for coupling in self.couplings:
-            row = self.basis.states.index(coupling.row_state)
-            column = self.basis.states.index(coupling.column_state)
-            matrices.append(csr_matrix(([coupling.strength], ([row], [column])), shape=(size, size)))
-        return np.sum(matrices)
+        return _sparse_matrix_from_elements(self.basis, self.couplings, size)
 
 
 @dataclass(frozen=True, eq=False)   
@@ -331,8 +291,8 @@ class GeneralOperator(Operator): # is there a better name? We avoid "DenseOperat
 
         The Hamiltonian class will require separating a general operator into CouplingOperator and EnergyShiftOperator contributions for efficiency. 
     """
- #    def __post_init__(self):
- #        super().__post_init__()
+    def __post_init__(self):
+        super().__post_init__()
 
     @property
     def couplings(self):
@@ -411,13 +371,22 @@ class GeneralOperator(Operator): # is there a better name? We avoid "DenseOperat
         """The sparse-matrix representation of the operator. If purely offdiagonal, the time-dependent phase factor is set equal to one."""
         # Convention is to return a matrix with only unique off-diagonal elements (don't include h.c.)
         size = len(self.basis.vectors)
-        matrices = []
-        for element in self.elements:
-            row = self.basis.states.index(element.row_state)
-            column = self.basis.states.index(element.column_state)
-            matrices.append(csr_matrix(([element.strength], ([row], [column])), shape=(size, size)))
-        return np.sum(matrices)
+        return _sparse_matrix_from_elements(self.basis, self.elements, size)
 
+
+def _sparse_matrix_from_elements(basis: StandardBasis, elements: list, size: int, value: str = 'strength') -> csr_matrix:
+    """ The sparse matrix holding each element's `value` attribute ('strength' or 'oscillation rate') at its (row_state, column_state) position. 
+
+        Returns the zero matrix when there are no elements (an operator whose input matrix was zero, e.g. a noise operator at
+        zero noise strength), 
+    """
+    position = {state: index for index, state in enumerate(basis.states)}
+    rows, columns, values = [], [], []
+    for element in elements:
+        rows.append(position[element.row_state])
+        columns.append(position[element.column_state])
+        values.append(getattr(element, value))
+    return csr_matrix((np.array(values) if values else np.zeros(0), (rows, columns)), shape=(size, size))
 
 def _conjugate_modulation(modulation_function: Callable | None) -> Callable | None:
     """ t -> conj(modulation_function(t)), or None if modulation_function is None. """

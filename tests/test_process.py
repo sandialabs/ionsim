@@ -25,7 +25,6 @@ from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.ionsim_error import IonSimError
 from ionsim import config
 from ionsim.state import State 
-from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.testing import assert_array_close
 
 class TestProcess(unittest.TestCase):
@@ -521,6 +520,49 @@ class TestGateFromLindbladian(unittest.TestCase):
                 with mock.patch.object(State, 'propagate_using_master_equation', autospec=True, side_effect=State.propagate_using_master_equation) as solve:
                     Gate.from_lindbladian(basis, lindbladian, self.duration, **options)
                 self.assertGreater(solve.call_count, 0)
+
+    def test_lindbladian_time_independent_flag(self):
+        """ lindbladian_time_independent (used by the GST gate models): True uses the matrix exponential even above the size cap,
+            False always solves the master equation, None is the default choice; all give the same gate. True with tracing out
+            raises. from_lindbladian_function passes the flag on. """
+        basis = StandardBasis([self.spins[0], self.mode])
+        _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
+        with _lindbladian_cap(0):
+            reference = Gate.from_lindbladian(basis, lindbladian, self.duration)
+            with mock.patch.object(State, 'propagate_using_master_equation') as solve:
+                forced = Gate.from_lindbladian(basis, lindbladian, self.duration, lindbladian_time_independent=True)
+            solve.assert_not_called()
+        assert_array_close(forced.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+        with mock.patch.object(State, 'propagate_using_master_equation', autospec=True,
+                               side_effect=State.propagate_using_master_equation) as solve:
+            solved = Gate.from_lindbladian(basis, lindbladian, self.duration, lindbladian_time_independent=False)
+        self.assertGreater(solve.call_count, 0)
+        assert_array_close(solved.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+        with self.assertRaises(IonSimError):
+            Gate.from_lindbladian(basis, lindbladian, self.duration, lindbladian_time_independent=True,
+                                  dofs_to_trace_out=[self.mode], initial_density_matrices_for_dofs_to_trace_out=[self.rho_motion])
+
+        def lindbladian_function(coupling_rate):
+            return _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, coupling_rate, self.decay_rate)[1]
+        with _lindbladian_cap(0), mock.patch.object(State, 'propagate_using_master_equation') as solve:
+            gate = Gate.from_lindbladian_function(basis, lindbladian_function, self.duration, {'coupling_rate': self.coupling_rate},
+                                                  lindbladian_time_independent=True)
+        solve.assert_not_called()
+        assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
+
+    def test_zero_strength_dissipator(self):
+        """ A Lindblad operator built from a zero matrix (a noise model evaluated at zero noise strength, as GST fits do) has no
+            elements; the Lindbladian is still time independent and the gate equals the one without the dissipator. """
+        basis = StandardBasis([self.spins[0]])
+        frame = [-state.energy for state in basis.states]
+        rabi = 2*np.pi * 50e3
+        hamiltonian = Hamiltonian(basis, [CouplingOperator.from_matrix(basis, rabi / 2 * Pauli.plus, 0.)], [0., 0.], sparse=False)
+        zero_noise = Dissipator(basis, [CouplingOperator.from_matrix(basis, 0. * Pauli.X, 0.)], [0., 0.])
+        with_zero = Lindbladian(hamiltonian=hamiltonian, dissipator=zero_noise)
+        self.assertTrue(with_zero.is_time_independent)
+        gate = Gate.from_lindbladian(basis, with_zero, 5e-6)
+        reference = Gate.from_lindbladian(basis, Lindbladian(hamiltonian=hamiltonian, dissipator=None), 5e-6)
+        assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-12)
 
     def test_time_dependent_lindbladian_solves_master_equation_by_default(self):
         """ A modulated coupling makes the Lindbladian time dependent, so the gate is built by solving the master equation. """
