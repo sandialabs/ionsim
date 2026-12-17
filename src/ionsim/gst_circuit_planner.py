@@ -18,42 +18,48 @@ from ionsim.gst_circuit_parser import GstCircuit, GstGate, gst_gate_from_label
 
 
 def _scaled_pseudo_inverse(fisher_information: Matrix, theta: Vector, tolerance: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """ (pseudo-inverse of J = I s s^T, s, undetermined) for a Fisher information matrix I: J is I in units of each parameter's
-        magnitude, s_i = |theta_i| (1 where theta_i = 0); directions of J with eigenvalues below tolerance times the largest
-        count as undetermined, and a parameter with a component along them is flagged in the boolean vector undetermined. """
+    """ pseudo-inverse of the scaled Fisher information matrix J = I s s^T; I is the Fisher information matrix I, s_i = |theta_i| or 1 if theta_i = 0 
+        Below the tolerance, eigenvalues correspond to undetermined direciton.""" 
     theta = np.asarray(theta, dtype=float)
     scale = np.where(theta != 0., np.abs(theta), 1.)
+    # Compute scaled FI: 
     scaled = np.asarray(fisher_information, dtype=float) * np.outer(scale, scale)
+    # Symmetrize the Fisher matrix (remove errors from roundoff / precision from finite differences and numerically small imaginary parts) 
+    # Fisher information matrix should be symmetric by definition, so this is an acceptable approximation/approach to mitigate precision/numerical error.  
     scaled = (scaled + scaled.T) / 2.
     eigenvalues, eigenvectors = np.linalg.eigh(scaled)
     determined = eigenvalues > tolerance * max(eigenvalues.max(), 1e-300)
+    # Get the pseudoinverse from the blocks that are determined (via tolerance threshold) 
     pseudo_inverse = (eigenvectors[:, determined] / eigenvalues[determined]) @ eigenvectors[:, determined].T
     undetermined = (eigenvectors[:, ~determined]**2).sum(axis=1) > 1e-6
     return pseudo_inverse, scale, undetermined
 
 
 def cramer_rao_bounds(fisher_information: Matrix, theta: Vector, relative: bool=False, tolerance: float=1e-10) -> np.ndarray:
-    """ Cramer-Rao bounds sqrt(diag(I^(-1))) on the standard deviations of the estimates of the parameters theta from a Fisher
-        information matrix I (same parameter order); with relative=True, divided by |theta_i| (nan where theta_i = 0).
+    """ Cramer-Rao bounds sqrt(diag(I^(-1))) on the standard deviations of the parameter estimates from a Fisher
+        information matrix I (same parameter order); relative=True => divides the bounds by |theta_i| (nan if theta_i = 0).
 
         The information is scaled to units of each parameter's magnitude, J = I s s^T with s_i = |theta_i| (1 where theta_i =
-        0), so that the determinacy test does not depend on the parameters' units. Directions of J with eigenvalues below
-        tolerance times the largest are not determined by the information: a parameter with a component along them is
-        undetermined and gets nan; the others get sqrt(diag(J^+)) s, i.e. their bounds given the determined combinations.
+        0), so that the determinacy test does not depend on the parameters' units. 
+
+        Directions of J with eigenvalues below tolerance times the largest are not determined by the Fisher Information. 
+        Undetermined parameters have a bound of nan; determined parameters have a bound of sqrt(diag(J^+)) s. 
     """
     theta = np.asarray(theta, dtype=float)
     pseudo_inverse, scale, undetermined = _scaled_pseudo_inverse(fisher_information, theta, tolerance)
     bounds = np.sqrt(np.clip(np.diag(pseudo_inverse), 0., None)) * scale
     bounds[undetermined] = np.nan
     if relative:
+        # Replace bounds with bound/|theta| for relative; if theta = 0, put NaN
+        # Suppress divide-by-zero errors since we handle them explicitly 
         with np.errstate(divide='ignore', invalid='ignore'):
             bounds = np.where(theta != 0., bounds / np.abs(theta), np.nan)
     return bounds
 
 
 def information_shares(group_fisher_information: list[Matrix]) -> np.ndarray:
-    """ Diagonal information share s_ig = (I_g)_ii / I_ii of each group g of circuits (I_g: the group's Fisher information,
-        I = sum_g I_g) about each parameter i: the fraction of the information about theta_i that group g carries if every
+    """ Diagonal information share s_ig = (I_g)_ii / I_ii of each group g of circuits via I_g the group's Fisher information,
+        about each parameter i. This represents the fraction of the information about theta_i that circuit group g carries if every
         other parameter were known (correlations ignored). Array (n_parameters, n_groups); nan where I_ii = 0. """
     groups = np.array([np.asarray(f, dtype=float) for f in group_fisher_information])
     diagonals = np.diagonal(groups, axis1=1, axis2=2).T                     # (n_parameters, n_groups)
