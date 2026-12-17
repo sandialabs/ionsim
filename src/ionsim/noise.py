@@ -51,12 +51,9 @@ class Noise:
 
         - parameter_name: the fluctuating function parameter.
         - probability_density_function: pdf(x) of the displacement x of the parameter. To make parameters of the distribution
-            variable (e.g. a width fitted by GST), give the pdf as functools.partial(pdf, **pdf_parameters), as
-            from_named_pdf does: its keyword arguments are the pdf parameters (see pdf_parameters), and
-            probability_density(x, **pdf_parameters) evaluates the pdf at other values of them. Positional arguments of the
-            partial, and arguments left at their defaults, stay fixed. A plain function pdf(x) has no variable parameters.
+            variable, give the pdf as functools.partial(pdf, **pdf_parameters), e.g. probability_density(x, **pdf_parameters). 
         - domain_arguments: quadrature grid of displacements, in units of the domain scale parameter if one is set.
-        - domain_scale_parameter: optional pdf parameter (e.g. 'standard_deviation') that domain_arguments are in units of, so
+        - domain_scale_parameter: optional pdf parameter (such as 'standard_deviation') that domain_arguments are in units of, so
             that the grid scales with the distribution's width as the width is varied. If None, domain_arguments are absolute
             displacements.
 
@@ -72,7 +69,7 @@ class Noise:
 
     def __post_init__(self):
         if self.domain_scale_parameter is not None and self.domain_scale_parameter not in self.pdf_parameters:
-            raise IonSimError(f"domain_scale_parameter {self.domain_scale_parameter!r} must be one of the pdf parameters "
+            raise IonSimError(f"Domain_scale_parameter {self.domain_scale_parameter!r} must be one of the pdf parameters "
                               f"{list(self.pdf_parameters)} (keyword arguments of a functools.partial pdf).")
 
     @classmethod
