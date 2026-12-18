@@ -22,7 +22,8 @@ from ionsim.lindbladian import Dissipator, Lindbladian
 from ionsim.gst_circuit_planner import GSTCircuitPlanner
 from ionsim.gst_circuit_parser import CircuitData 
 from ionsim.gate_set_tomography import (mle_solve_for_gate_parameters, staged_mle_solve_for_gate_parameters, gate_set_errors,
-                                        log_likelihood)
+                                        log_likelihood, parameter_squared_errors, _GstProblem)
+from ionsim.gst_circuit_parser import GstCircuit
 from ionsim.gate_set_model import GateSetModel
 
 
@@ -274,6 +275,40 @@ class TestGST(unittest.TestCase):
         _, interpolated_matrices = self.gst_circuit_planner.compute_design_fisher_information(self.gst_circuits, self.true_values)
         exact, interpolated = sum(exact_matrices.values()), sum(interpolated_matrices.values())
         np.testing.assert_allclose(interpolated, exact, rtol=1e-4)
+
+class TestGstHelpers(unittest.TestCase):
+    """ Small GST helpers on a toy model (moved from test_gst_circuit_noise.py) """
+
+    def test_parameter_squared_errors(self):
+        def prep(p: float):
+            return np.array([1. - p, 0., 0., p])
+        def POVM(p: float):
+            return {'0': np.array([1., 0., 0., 0.]), '1': np.array([0., 0., 0., 1.])}
+        def gate(a: float, b: float):
+            return np.eye(4)
+        model = GateSetModel(prep, POVM, {'Gxpi2:0': gate})
+        model.set_parameter('p', model='shared')
+        squared = parameter_squared_errors(model, [0.1, 1., 2.], {'shared:p': 0.2, 'Gxpi2:0.a': 0.5, 'Gxpi2:0.b': 0.})
+        self.assertEqual(list(squared), ['shared:p', 'Gxpi2:0.a', 'Gxpi2:0.b'])
+        np.testing.assert_allclose(list(squared.values()), [0.01, 0.25, 4.])
+        relative = parameter_squared_errors(model, [0.1, 1., 2.], [0.2, 0.5, 0.], relative_error=True)
+        np.testing.assert_allclose([relative['shared:p'], relative['Gxpi2:0.a']], [0.25, 1.])
+        self.assertTrue(np.isnan(relative['Gxpi2:0.b']))
+
+    def test_scaling_options_require_dimensionless_fit(self):
+        """ Options of dimensionless fitting (e.g. parameter_scales) are rejected without dimensionless_fit=True """
+        def prep(p: float):
+            return np.array([1. - p, 0., 0., p])
+        def POVM(p: float):
+            return {'0': np.array([1., 0., 0., 0.]), '1': np.array([0., 0., 0., 1.])}
+        def gate(a: float):
+            return np.eye(4)
+        model = GateSetModel(prep, POVM, {'Gxpi2:0': gate})
+        model.set_parameter('p', model='shared', guess=0.01, bounds=(0., 0.5))
+        with self.assertRaises(ValueError):
+            _GstProblem([GstCircuit.plan([], ['Gxpi2:0'], 1, [], [0])], model, require_data=False,
+                        parameter_scales={'shared:p': 1e-3})
+
 
 if __name__ == '__main__':
     unittest.main()

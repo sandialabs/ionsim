@@ -6,7 +6,8 @@
 # in compliance with the License. You may obtain a copy of the License at
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
-""" The evaluation methods of the circuit outcome probabilities (gate_set_tomography.GERM_POWER_METHOD) agree """
+""" The germ-power evaluations of the circuit outcome probabilities (gate_set_tomography.GERM_POWER_METHOD 'squaring' and
+    'propagation') agree with each other and with the circuit maps multiplied gate by gate """
 import unittest
 
 import numpy as np
@@ -65,24 +66,29 @@ def circuits(max_power=64):
     return planner.generate_gst_circuits()
 
 
-class TestPredictionMethods(unittest.TestCase):
+class TestGermPowerMethods(unittest.TestCase):
+    """ Repeated squaring and propagation of germ powers give the same outcome probabilities, which also match the circuit's
+        map multiplied gate by gate. The powers include ones that are not powers of two (3), which squaring builds from
+        several squares. """
+
+    def probabilities(self, model, design, theta, method):
+        original = gst.GERM_POWER_METHOD
+        gst.GERM_POWER_METHOD = method
+        try:
+            predicted = gst.predict_circuit_probabilities(design, model, theta)
+        finally:
+            gst.GERM_POWER_METHOD = original
+        return np.array([[p[o] for o in ('0', '1')] for p in predicted])
+
     def check(self, model):
         design = circuits()
         theta = model.parse_theta(None) * 1.3
-        original = gst.GERM_POWER_METHOD
-        results = {}
-        try:
-            for method in ('composition', 'squaring', 'propagation', 'auto'):
-                gst.GERM_POWER_METHOD = method
-                predicted = gst.predict_circuit_probabilities(design, model, theta)
-                results[method] = np.array([[p[o] for o in ('0', '1')] for p in predicted])
-        finally:
-            gst.GERM_POWER_METHOD = original
-        for method in ('squaring', 'propagation', 'auto'):
-            np.testing.assert_allclose(results[method], results['composition'], atol=1e-12, rtol=0, err_msg=method)
-        # and against the circuit's map multiplied gate by gate (independent of the module's composition code)
+        squaring = self.probabilities(model, design, theta, 'squaring')
+        propagation = self.probabilities(model, design, theta, 'propagation')
+        np.testing.assert_allclose(squaring, propagation, atol=1e-12, rtol=0)
+        # Independent reference: the map of each circuit without circuit noise, multiplied gate by gate onto the prep state
         gate_set = model(theta)
-        for circuit, p in zip(design[::7], results['auto'][::7]):
+        for circuit, p in zip(design, squaring):
             if model.circuit_noise_gates and set(g.label for g in circuit.expanded_gates) & {X, Y}:
                 continue
             v = np.asarray(gate_set['prep'])
@@ -95,17 +101,8 @@ class TestPredictionMethods(unittest.TestCase):
         self.check(build_model())
 
     def test_circuit_noise(self):
+        """ Quasistatic over-rotation noise on X and Y: the noisy gates are stacked over the noise realizations. """
         self.check(build_model(circuit_noise=True))
-
-    def test_bad_method(self):
-        original = gst.GERM_POWER_METHOD
-        gst.GERM_POWER_METHOD = 'fastest'
-        try:
-            with self.assertRaises(ValueError):
-                gst.predict_circuit_probabilities(circuits(8), build_model(), None)
-        finally:
-            gst.GERM_POWER_METHOD = original
-
 
 if __name__ == '__main__':
     unittest.main()

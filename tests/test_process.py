@@ -624,7 +624,7 @@ class TestGateFromLindbladian(unittest.TestCase):
     def test_lindbladian_time_independent_flag(self):
         """ lindbladian_time_independent (used by the GST gate models): True uses the matrix exponential even above the size cap,
             False always solves the master equation, None is the default choice; all give the same gate. True with tracing out
-            raises. from_lindbladian_function passes the flag on. """
+            raises. (from_lindbladian_function passes the flag on: test_gates_from_hamiltonian_and_lindbladian_functions.) """
         basis = StandardBasis([self.spins[0], self.mode])
         _, lindbladian = _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, self.coupling_rate, self.decay_rate)
         with _lindbladian_cap(0):
@@ -641,14 +641,6 @@ class TestGateFromLindbladian(unittest.TestCase):
         with self.assertRaises(IonSimError):
             Gate.from_lindbladian(basis, lindbladian, self.duration, lindbladian_time_independent=True,
                                   dofs_to_trace_out=[self.mode], initial_density_matrices_for_dofs_to_trace_out=[self.rho_motion])
-
-        def lindbladian_function(coupling_rate):
-            return _red_sideband_lindbladian(basis, self.spins[0], self.spins[0], self.mode, coupling_rate, self.decay_rate)[1]
-        with _lindbladian_cap(0), mock.patch.object(State, 'propagate_using_master_equation') as solve:
-            gate = Gate.from_lindbladian_function(basis, lindbladian_function, self.duration, {'coupling_rate': self.coupling_rate},
-                                                  lindbladian_time_independent=True)
-        solve.assert_not_called()
-        assert_array_close(gate.process_matrix, reference.process_matrix, rtol=0, atol=1e-6)
 
     def test_zero_strength_dissipator(self):
         """ A Lindblad operator built from a zero matrix (a noise model evaluated at zero noise strength, as GST fits do) has no
