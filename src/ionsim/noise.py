@@ -53,38 +53,42 @@ class Noise:
         - probability_density_function: pdf(x) of the displacement x of the parameter. To make parameters of the distribution
             variable, build the noise with from_named_pdf or from_custom_pdf, which store the pdf as
             functools.partial(pdf, **pdf_parameters); probability_density(x, **pdf_parameters) evaluates it at other values. 
-        - domain_arguments: quadrature grid of displacements, in units of the domain scale parameter if one is set.
-        - domain_scale_parameter: optional pdf parameter (such as 'standard_deviation') that domain_arguments are in units of, so
-            that the grid scales with the distribution's width as the width is varied. If None, domain_arguments are absolute
-            displacements.
+        - domain_arguments: the grid that specifies the quadrature rule: absolute displacements of the parameter, or, if a
+            domain unit parameter is set, displacements in units of that parameter.
+        - domain_unit_parameter: optional name of the pdf parameter (e.g. 'standard_deviation') that domain_arguments are in
+            units of, so that the grid follows the distribution's width. If None, domain_arguments are absolute displacements.
+
+        Quadrature rule: averages over the noise, sum_k w_k f(x_k) ~ integral of pdf(x) f(x) dx, use the nodes
+        x_k = quadrature_points() and the weights w_k = quadrature_weights(). Both depend on the pdf parameters (the nodes
+        through the domain unit parameter, the weights through the pdf), so evaluate them at the same pdf parameters.
     """
     parameter_name: str
     probability_density_function: Callable
     domain_arguments: Vector
-    domain_scale_parameter: str | None = None
+    domain_unit_parameter: str | None = None
 
     def __post_init__(self):
-        if self.domain_scale_parameter is not None and self.domain_scale_parameter not in self.pdf_parameters:
-            raise IonSimError(f"Domain_scale_parameter {self.domain_scale_parameter!r} must be one of the pdf parameters "
+        if self.domain_unit_parameter is not None and self.domain_unit_parameter not in self.pdf_parameters:
+            raise IonSimError(f"domain_unit_parameter {self.domain_unit_parameter!r} must be one of the pdf parameters "
                               f"{list(self.pdf_parameters)} (keyword arguments of a functools.partial pdf).")
 
     @classmethod
     def from_named_pdf(cls, parameter_name: str, pdf_name: str, pdf_parameters: dict[str, float],
-            domain_arguments: Vector, domain_scale_parameter: str | None = None):
+            domain_arguments: Vector, domain_unit_parameter: str | None = None):
         """ Build noise for a function parameter from the name of its probability density function. The pdf parameters given are variable."""
         if pdf_name not in _PROBABILITY_DENSITY_FUNCTIONS:
             raise IonSimError(f"Unknown pdf {pdf_name!r}; available: {list(_PROBABILITY_DENSITY_FUNCTIONS)}.")
         return cls.from_custom_pdf(parameter_name, _PROBABILITY_DENSITY_FUNCTIONS[pdf_name], pdf_parameters, domain_arguments,
-                                   domain_scale_parameter)
+                                   domain_unit_parameter)
 
     @classmethod
     def from_custom_pdf(cls, parameter_name: str, pdf: Callable, pdf_parameters: dict[str, float], domain_arguments: Vector,
-            domain_scale_parameter: str | None = None):
+            domain_unit_parameter: str | None = None):
         """ Build noise from a probability density function pdf(x, **pdf_parameters) of the displacement x and named
             parameters, e.g.
                 def two_sided(x, width, center=0.05):
                     ...
-                Noise.from_custom_pdf('theta', two_sided, {'width': 0.01}, np.linspace(-6, 6, 41), domain_scale_parameter='width')
+                Noise.from_custom_pdf('theta', two_sided, {'width': 0.01}, np.linspace(-6, 6, 41), domain_unit_parameter='width')
 
             The pdf parameters given are variable while the pdf's other arguments stay at their defaults."""
         try:
@@ -92,7 +96,7 @@ class Noise:
         except TypeError as error:
             raise IonSimError(f"pdf_parameters {list(pdf_parameters)} must be keyword arguments of the pdf {pdf!r}, after the "
                               f"displacement x: {error}.") from None
-        return cls(parameter_name, partial(pdf, **pdf_parameters), domain_arguments, domain_scale_parameter)
+        return cls(parameter_name, partial(pdf, **pdf_parameters), domain_arguments, domain_unit_parameter)
 
     @property
     def pdf_parameters(self) -> dict[str, float]:
@@ -112,23 +116,23 @@ class Noise:
         # keyword arguments at the call override those bound in a functools.partial pdf
         return self.probability_density_function(x, **pdf_parameters)
 
-    def displacements(self, **pdf_parameters) -> np.ndarray:
-        """Quadrature grid of displacements x_k: domain_arguments, times the domain scale parameter's value if one is set,
-            optionally at other values of the pdf parameters."""
+    def quadrature_points(self, **pdf_parameters) -> np.ndarray:
+        """ Nodes x_k of the quadrature rule in units of the noisy parameter's domain_arguments. 
+             Nodes are multiplied by the domain unit parameter's value if one is set and optionally at other values of the pdf parameters."""
         self._check_pdf_parameters(pdf_parameters)
         xs = np.asarray(self.domain_arguments, dtype=float)
-        if self.domain_scale_parameter is None:
+        if self.domain_unit_parameter is None:
             return xs
-        scale = {**self.pdf_parameters, **pdf_parameters}[self.domain_scale_parameter]
+        scale = {**self.pdf_parameters, **pdf_parameters}[self.domain_unit_parameter]
         if not np.isfinite(scale) or scale <= 0.:
-            raise IonSimError(f"The domain scale {self.domain_scale_parameter!r} must be positive and finite; received {scale}. ")
+            raise IonSimError(f"The domain unit parameter {self.domain_unit_parameter!r} must be positive and finite; received {scale}.")
         return scale * xs
 
     def quadrature_weights(self, **pdf_parameters) -> np.ndarray:
         """ Weights w_k such that sum_k w_k f(x_k) is the estimate of the integral of p(x) f(x) over the
-                displacements x_k (displacements()), where p is the probability density function, optionally at other values
-                of the pdf parameters. Output weights are normalized. """
-        xs = self.displacements(**pdf_parameters)
+                quadrature points x_k (quadrature_points()), where p is the probability density function, optionally at other
+                values of the pdf parameters. Output weights are normalized. """
+        xs = self.quadrature_points(**pdf_parameters)
         weights = trapezoid_weights(xs)
         weights *= np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
         # Normalize weights: 
@@ -139,7 +143,7 @@ class Noise:
 
     def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
         """ Average function(x) over the noisy variable x, sum_k w_k function(x_k) optionally at other values of the pdf parameters.""" 
-        return weighted_sum(function, self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters))
+        return weighted_sum(function, self.quadrature_points(**pdf_parameters), self.quadrature_weights(**pdf_parameters))
 
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""

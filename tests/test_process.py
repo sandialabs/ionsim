@@ -266,7 +266,7 @@ class TestProcess(unittest.TestCase):
         # R(theta) on spin a with Gaussian circuit-level noise on theta: P(1) = (1 - cos(theta) exp(-sigma^2/2)) / 2
         theta, sigma = 1.1, np.pi/10
         noise = Noise.from_named_pdf('theta', 'gaussian', {'standard_deviation': sigma}, np.linspace(-8, 8, 161),
-                                     domain_scale_parameter='standard_deviation')
+                                     domain_unit_parameter='standard_deviation')
         circuit = Circuit.from_gates([Gate.from_unitary_function(self.basis, Unitary.R, {'phi': 0., 'theta': theta}, [self.spin_a])], noise)
         function = circuit.process_matrix_function
         name = 'theta_noise_standard_deviation'
@@ -328,7 +328,7 @@ class TestProcess(unittest.TestCase):
             return Lindbladian(hamiltonian(rabi_rate), Dissipator(basis, [CouplingOperator.from_matrix(basis, 0.*Pauli.X, 0)], [0, 0]))
         duration, rabi_rate = 1e-6, 2*np.pi*1e5
         noise = Noise.from_named_pdf('rabi_rate', 'gaussian', {'standard_deviation': 2*np.pi*1e3}, np.linspace(-4, 4, 41),
-                                     domain_scale_parameter='standard_deviation')
+                                     domain_unit_parameter='standard_deviation')
 
         gate = Gate.from_lindbladian_function(basis, lindbladian, duration, {'rabi_rate': rabi_rate}, lindbladian_time_independent=True)
         reference = Gate.from_lindbladian(basis, lindbladian(rabi_rate), duration, lindbladian_time_independent=True)

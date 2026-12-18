@@ -54,7 +54,7 @@ def build_model(circuit_noise=False):
     if circuit_noise:
         pdf = lambda x, standard_deviation: np.exp(-x**2 / (2. * standard_deviation**2)) / np.sqrt(2. * np.pi) / standard_deviation
         noise = sm.Noise.from_custom_pdf('over_rotation', pdf, {'standard_deviation': 0.02}, np.linspace(-4., 4., 9),
-                                         domain_scale_parameter='standard_deviation')
+                                         domain_unit_parameter='standard_deviation')
         model.set_circuit_noise(noise, models=[X, Y], guess=0.02, bounds=(1e-4, 0.2))
     return model
 

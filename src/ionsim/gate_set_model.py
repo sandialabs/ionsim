@@ -486,7 +486,7 @@ class GateSetModel:
             which is not a product of noise-averaged gates (that would describe the noise as Markovian).
 
             - noise: Its variable pdf parameters (Noise.pdf_parameters, e.g. from Noise.from_named_pdf) become GST parameters. 
-                    A grid that scales with the width keeps the quadrature accurate as the width is fitted. 
+                    A grid in units of the width keeps the quadrature accurate as the width is fitted. 
             - models: labels of the gates sharing the noise, e.g. ['Gxpi2:0', 'Gypi2:0'] (gates driven by the same laser).
                 Default: every gate with an argument named noise.parameter_name.
             - guess, bounds: initial guess and (lower, upper) bounds of the distribution's parameters, which become GST
@@ -592,9 +592,9 @@ class GateSetModel:
         return dict(zip(self._circuit_noise['pdf_parameters'], self.model_parameters(theta, CIRCUIT_NOISE)))
 
     def circuit_noise_realizations(self, theta: Vector) -> tuple[np.ndarray, np.ndarray]:
-        """ The circuit noise's realizations (displacements x_k, weights w_k) at theta's distribution parameters."""
+        """ The circuit noise's realizations (displacements x_k, weights w_k) at theta's distribution parameters.""" 
         pdf_parameters = self.circuit_noise_parameters(theta)
-        return self.circuit_noise.displacements(**pdf_parameters), self.circuit_noise.quadrature_weights(**pdf_parameters)
+        return self.circuit_noise.quadrature_points(**pdf_parameters), self.circuit_noise.quadrature_weights(**pdf_parameters)
 
     def displaced_model_parameters(self, theta: Vector, gate: str | GstGate, displacement: float=0.) -> Vector:
         """ A gate's arguments at theta, with its circuit-noise argument (if any) displaced by `displacement` """

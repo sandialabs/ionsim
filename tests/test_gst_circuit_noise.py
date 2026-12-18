@@ -35,14 +35,14 @@ SIGMA = 'amplitude_offset_noise_standard_deviation'
 
 def gaussian_noise(sigma=0.02, n_points=41, half_width=6.):
     return Noise.from_named_pdf('amplitude_offset', 'gaussian', {'standard_deviation': sigma},
-                                np.linspace(-half_width, half_width, n_points), domain_scale_parameter='standard_deviation')
+                                np.linspace(-half_width, half_width, n_points), domain_unit_parameter='standard_deviation')
 
 
 class TestNoiseRealizations(unittest.TestCase):
 
     def test_realizations_and_average(self):
         noise = gaussian_noise(0.1, 21, 5.)
-        xs, weights = noise.displacements(), noise.quadrature_weights()
+        xs, weights = noise.quadrature_points(), noise.quadrature_weights()
         np.testing.assert_allclose(xs, 0.1 * np.linspace(-5, 5, 21))
         self.assertAlmostEqual(weights.sum(), 1., places=14)
         np.testing.assert_allclose(noise.quadrature_weights(), weights)
@@ -54,13 +54,13 @@ class TestNoiseRealizations(unittest.TestCase):
         self.assertAlmostEqual(noise.average_function(np.cos), np.exp(-0.1**2 / 2), places=6)
 
     def test_realizations_follow_the_width(self):
-        """ With domain_scale_parameter, the realizations at another width are the scaled grid with the same weights """
+        """ With domain_unit_parameter, the realizations at another width are the rescaled grid with the same weights """
         noise = gaussian_noise(0.2, 21, 5.)
-        xs, weights = noise.displacements(standard_deviation=0.3), noise.quadrature_weights(standard_deviation=0.3)
+        xs, weights = noise.quadrature_points(standard_deviation=0.3), noise.quadrature_weights(standard_deviation=0.3)
         np.testing.assert_allclose(xs, 0.3 * np.linspace(-5, 5, 21), rtol=1e-14)
         np.testing.assert_allclose(weights, noise.quadrature_weights(), rtol=1e-12)
         with self.assertRaises(IonSimError):         # zero width
-            noise.displacements(standard_deviation=0.)
+            noise.quadrature_points(standard_deviation=0.)
 
 
 class TestCircuitNoise(unittest.TestCase):

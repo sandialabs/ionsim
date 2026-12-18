@@ -18,8 +18,8 @@ from ionsim.noise import Noise, _gaussian
 from ionsim.testing import assert_array_close
 
 def realizations(noise, **pdf_parameters):
-    """ (displacements, quadrature weights) of a noise at the same pdf parameters """
-    return noise.displacements(**pdf_parameters), noise.quadrature_weights(**pdf_parameters)
+    """ (quadrature points, quadrature weights) of a noise at the same pdf parameters """
+    return noise.quadrature_points(**pdf_parameters), noise.quadrature_weights(**pdf_parameters)
 
 
 class TestNoise(unittest.TestCase):
@@ -69,16 +69,16 @@ class TestNoise(unittest.TestCase):
 
         # A grid in units of the standard deviation follows the distribution's width
         scaled = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.01}, np.linspace(-8, 8, 161),
-                                      domain_scale_parameter='standard_deviation')
-        np.testing.assert_allclose(scaled.displacements(), 0.01*np.linspace(-8, 8, 161))
+                                      domain_unit_parameter='standard_deviation')
+        np.testing.assert_allclose(scaled.quadrature_points(), 0.01*np.linspace(-8, 8, 161))
         for sigma in [0.01, 1e-4, 3.]:
             self.assertAlmostEqual(scaled.average_function(lambda x: np.array([[1.]]), standard_deviation=sigma)[0, 0], 1., places=10)
             # places=9: weighted_sum skips weights below 1e-12 (the tails beyond ~7 sigma), which moves <x^2> by ~2e-10
             self.assertAlmostEqual(scaled.average_function(lambda x: np.array([[x**2]]), standard_deviation=sigma)[0, 0] / sigma**2, 1., places=9)
         with self.assertRaises(IonSimError):        # the scale must be a pdf parameter
-            Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, self.dzs, domain_scale_parameter='width')
+            Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, self.dzs, domain_unit_parameter='width')
         with self.assertRaises(IonSimError):        # ... with a positive value
-            scaled.displacements(standard_deviation=0.)
+            scaled.quadrature_points(standard_deviation=0.)
 
     def test_custom_pdf(self):
         """ from_custom_pdf: the given pdf parameters are variable, the pdf's other arguments stay at their defaults; the
@@ -86,9 +86,9 @@ class TestNoise(unittest.TestCase):
         def two_sided(x, width, center=0.):
             return 0.5 * (_gaussian(x, width, -center) + _gaussian(x, width, center))
         grid = np.linspace(-6, 6, 25)
-        noise = Noise.from_custom_pdf('z', two_sided, {'width': 0.2}, grid, domain_scale_parameter='width')
+        noise = Noise.from_custom_pdf('z', two_sided, {'width': 0.2}, grid, domain_unit_parameter='width')
         self.assertEqual(noise.pdf_parameters, {'width': 0.2})             # center (not given) is fixed
-        named = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_scale_parameter='standard_deviation')
+        named = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_unit_parameter='standard_deviation')
         for a, b in zip(realizations(noise, width=0.3), realizations(named, standard_deviation=0.3)):
             np.testing.assert_allclose(a, b, rtol=1e-12)
         with self.assertRaises(IonSimError):        # a fixed argument cannot be varied
@@ -97,7 +97,7 @@ class TestNoise(unittest.TestCase):
             Noise.from_custom_pdf('z', two_sided, {'sigma': 0.2}, grid)
 
         # Equivalent: the pdf given directly as functools.partial (what from_custom_pdf stores)
-        direct = Noise('z', partial(two_sided, width=0.2), grid, domain_scale_parameter='width')
+        direct = Noise('z', partial(two_sided, width=0.2), grid, domain_unit_parameter='width')
         for a, b in zip(realizations(direct, width=0.3), realizations(noise, width=0.3)):
             np.testing.assert_allclose(a, b, rtol=0)
 
