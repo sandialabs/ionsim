@@ -514,6 +514,7 @@ class Circuit(Process):
     process_matrix_function: Callable | None = None
     #parameters: None | dict[str, float] = field(default_factory=dict) 
 
+    # TODO: remove process matrix function capabilities for now 
  #    def __post_init__(self):
  #        # Check that process_matrix_function(*parameter_args) == process_matrix 
  #        parameter_names, arguments = list(self.parameters.keys()), list(self.parameters.values())
