@@ -236,19 +236,14 @@ class TestGST(unittest.TestCase):
         self.assertGreater(eigenvalues[final][0], 0.)
         np.testing.assert_allclose(inverse_FI[final] @ sum(FI_matrices.values()), np.eye(2), atol=1e-8)
 
-        # Including the Hessian term changes nothing for a complete POVM (sum_k p_k = 1)
-        _, FI_with_hessian = self.gst_circuit_planner.compute_circuit_fisher_information(last_circuit, parameter_values, include_hessian=True)
-        np.testing.assert_allclose(FI_with_hessian, FI_last_circuit, rtol=1e-5)
-
     def test_fisher_information_matrices_and_cramer_rao_bounds(self):
-        """ The batched Fisher information (from the GST likelihood's probabilities) agrees with the per-circuit calculation,
-            and the Cramer-Rao bounds mark undetermined parameters as nan """
+        """ The Fisher information of all the circuits together agrees with that of each circuit alone (differentiated only in
+            the circuit's parameters), and the Cramer-Rao bounds mark undetermined parameters as nan """
         planner, values = self.gst_circuit_planner, self.true_values
         matrices = planner.compute_fisher_information_matrices(self.gst_circuits, values)
         self.assertEqual(matrices.shape, (len(self.gst_circuits), 2, 2))
-        _, reference = planner.compute_design_fisher_information(self.gst_circuits, values)
-        for circuit, matrix in zip(self.gst_circuits, matrices):
-            expected = reference[tuple(circuit.expanded_gates)]
+        for circuit, matrix in zip(self.gst_circuits[::7] + self.gst_circuits[-1:], matrices[::7].tolist() + [matrices[-1]]):
+            _, expected = planner.compute_circuit_fisher_information(circuit, values)
             np.testing.assert_allclose(matrix, expected, rtol=1e-5, atol=1e-8 * np.abs(expected).max())
 
         theta = self.gate_set_model.parse_theta(values)

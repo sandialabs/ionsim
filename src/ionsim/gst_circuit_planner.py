@@ -3,16 +3,14 @@ import re
 import yaml 
 from pathlib import Path 
 from itertools import product
-import inspect
 import matplotlib.pyplot as plt
 import warnings
 
 from ionsim.state import State 
 from ionsim.operators import Operator  
-from ionsim.process import Circuit, Gate, Circuit_Process_Matrix_Function, GateProcessMatrixCache
+from ionsim.process import Circuit, Gate
 from ionsim.custom_types import Matrix, Vector
 from ionsim.custom_math import finite_difference_derivatives
-from ionsim.config import NUMERICAL_EQUIVALENCE_THRESHOLD
 from ionsim.gate_set_model import GateSetModel, CIRCUIT_NOISE
 from ionsim.gst_circuit_parser import GstCircuit, GstGate, gst_gate_from_label
 from ionsim.ionsim_error import IonSimError
@@ -207,8 +205,6 @@ class GSTCircuitPlanner:
             raise TypeError(f"gate_set_model must be a GateSetModel object; received {type(gate_set_model).__name__}.")
         self.gate_set_model = gate_set_model
         self.evaluator_tolerance = evaluator_tolerance
-        # Gate process matrices are cached across every circuit of the design
-        self.gate_cache = GateProcessMatrixCache()
 
         self.long_GST = long_sequence_GST
 
@@ -546,78 +542,41 @@ class GSTCircuitPlanner:
             germ_process_matrix = gate_set_model.gate_process_matrix(gate, theta) @ germ_process_matrix
         return germ_process_matrix
 
-    def build_circuit_process_matrix_function(self, circuit: GstCircuit) -> Circuit_Process_Matrix_Function | None:
-        """ Circuit process matrix function (Circuit_Process_Matrix_Function) whose keyword arguments are the global
-            parameter names of self.gate_set_model, e.g. 'shared:amplitude_noise_strength' or 'MS:0:1.phi_error', so shared
-            parameters are a single argument. Gate process matrices are cached across all circuits of the planner.
-            Returns None for an empty circuit.
-        """
+    def _circuit_parameter_indices(self, circuit: GstCircuit) -> np.ndarray:
+        """ Indices (in self.gate_set_model.parameter_names) of the parameters a circuit's outcome probabilities depend on: the
+            prep and POVM models, the circuit's gates, and the circuit noise if it acts on them """
         gate_set_model = self._require_gate_set_model()
-        gates = list(circuit.expanded_gates)
-        if not gates:
-            return None
-        missing = sorted({gate.label for gate in gates if gate not in gate_set_model.gate_models})
-        if missing:
-            raise ValueError(f"No gate models for {missing} in the planner's gate set model (models exist for {[g.label for g in gate_set_model.gate_models]}).")
-
-        # Map each gate argument, namespaced by gate label, to its global parameter name (shared arguments map to one name)
-        parameter_names = {}
-        for gate in dict.fromkeys(gates):
-            argument_names = inspect.signature(gate_set_model.evaluation_gate_models[gate]).parameters.keys()
-            for argument, global_name in zip(argument_names, gate_set_model.argument_names(gate)):
-                parameter_names[f"{gate.label}.{argument}"] = global_name
-
-        # Circuit-level noise (GateSetModel.set_circuit_noise): averaged by the helper over the same realizations as the GST
-        # likelihood, displacing only the gate set model's noisy gates; its distribution parameters take their global names
-        noise, noisy_labels = None, None
-        noisy_gates = [g for g in dict.fromkeys(gates) if g in gate_set_model.circuit_noise_gates]
-        if noisy_gates:
-            noise = gate_set_model.circuit_noise
-            noisy_labels = [g.label for g in noisy_gates]
-            for argument, global_name in zip(gate_set_model.model_parameter_names[CIRCUIT_NOISE],
-                                             gate_set_model.argument_names(CIRCUIT_NOISE)):
-                parameter_names[argument] = global_name
-
-        # The helper composes its gate sequence left to right as matrices, i.e. last-applied gate first
-        evaluation_models = gate_set_model.evaluation_gate_models   # interpolated where requested
-        return Circuit_Process_Matrix_Function([evaluation_models[g] for g in gates[::-1]], separator='.',
-                    gate_labels=[g.label for g in gates[::-1]], parameter_names=parameter_names,
-                    gate_cache=self.gate_cache, evaluator_tolerance=self.evaluator_tolerance,
-                    noise=noise, noisy_gate_labels=noisy_labels)
-
-    def _circuit_probability_derivatives(self, circuit: GstCircuit, parameter_values, order: int):
-        """ Outcome probabilities of a circuit (prep and POVM models included) and their derivatives with respect to every
-            parameter the circuit depends on.
-
-            Returns (outcome labels, parameter indices, probabilities, jacobian [param, outcome], hessian [param, param, outcome] or None)
-        """
-        gate_set_model = self._require_gate_set_model()
-        theta_0 = gate_set_model.parse_theta(parameter_values)
-        names = gate_set_model.parameter_names
-        circuit_function = self.build_circuit_process_matrix_function(circuit)
-
-        # Parameters the probabilities depend on: prep, POVM, the circuit's gates, and the circuit noise if it acts on them
         models = ['prep', 'POVM'] + list(dict.fromkeys(circuit.expanded_gates))
         if set(gate_set_model.circuit_noise_gates).intersection(circuit.expanded_gates):
             models.append(CIRCUIT_NOISE)
-        wrt = gate_set_model.parameter_indices_of_models(models)
+        return np.asarray(gate_set_model.parameter_indices_of_models(models), dtype=int)
+
+    def _probability_derivatives(self, gst_circuits: list[GstCircuit], parameter_values, wrt=None):
+        """ Outcome probabilities of circuits and their first derivatives with respect to the parameters with indices wrt
+            (default: every parameter), from the outcome probabilities of the GST likelihood
+            (gate_set_tomography.predict_circuit_probabilities: prep and POVM models, exact or interpolated gate models, the
+            circuit-noise average if any) differentiated by finite differences. Each finite-difference step evaluates every
+            circuit once, so the cost grows with the number of parameters rather than with the circuits' lengths.
+
+            Returns (outcome labels, wrt, probabilities [circuit, outcome], jacobian [parameter, circuit, outcome])
+        """
+        # Imported here: the planner is a design tool and only needs the GST module for its probabilities
+        from ionsim.gate_set_tomography import predict_circuit_probabilities
+        gate_set_model = self._require_gate_set_model()
+        theta_0 = gate_set_model.parse_theta(parameter_values)
+        wrt = np.arange(len(theta_0)) if wrt is None else np.asarray(wrt, dtype=int)
         outcome_labels = list(gate_set_model.measurement_effects(theta_0).keys())
-        circuit_arguments = [] if circuit_function is None else [(name, names.index(name)) for name in circuit_function.parameter_names]
 
         def probabilities(x):
             theta = theta_0.copy()
             theta[wrt] = x
-            rho = gate_set_model.prep_state(theta)
-            effects = gate_set_model.measurement_effects(theta)
-            effect_matrix = np.vstack([np.asarray(effects[label]) for label in outcome_labels])
-            if circuit_function is not None:
-                rho = circuit_function(**{name: theta[i] for name, i in circuit_arguments}) @ rho
-            return np.real(effect_matrix @ rho)
+            predicted = predict_circuit_probabilities(gst_circuits, gate_set_model, theta)
+            return np.array([[p[label] for label in outcome_labels] for p in predicted])
 
         bounds = [gate_set_model.layout['bounds'][i] for i in wrt]
-        probs, jacobian, hessian = finite_difference_derivatives(probabilities, theta_0[wrt], order=order,
-                                        evaluator_tolerance=self.evaluator_tolerance, bounds=bounds)
-        return outcome_labels, wrt, probs, jacobian, hessian
+        probs, jacobian, _ = finite_difference_derivatives(probabilities, theta_0[wrt], order=1,
+                                                           evaluator_tolerance=self.evaluator_tolerance, bounds=bounds)
+        return outcome_labels, wrt, probs, jacobian
 
     def compute_circuit_sensitivity(self, circuit: GstCircuit, parameter_values: Vector | dict | None=None) -> dict:
         """ Derivatives of a circuit's outcome probabilities with respect to the gate-set parameters it depends on
@@ -629,12 +588,18 @@ class GSTCircuitPlanner:
             Returns {parameter name: {outcome label: dp_outcome/dparameter}}
         """
         names = self._require_gate_set_model().parameter_names
-        outcome_labels, wrt, _, jacobian, _ = self._circuit_probability_derivatives(circuit, parameter_values, order=1)
-        return {names[i]: dict(zip(outcome_labels, jacobian[a])) for a, i in enumerate(wrt)}
+        outcome_labels, wrt, _, jacobian = self._probability_derivatives([circuit], parameter_values,
+                                                                          self._circuit_parameter_indices(circuit))
+        return {names[i]: dict(zip(outcome_labels, jacobian[a, 0])) for a, i in enumerate(wrt)}
 
     def compute_circuit_sensitivities(self, gst_circuits: list[GstCircuit], parameter_values: Vector | dict | None=None) -> dict:
-        """ compute_circuit_sensitivity() for each circuit, keyed by the circuit's expanded gate sequence """
-        return {tuple(circ.expanded_gates): self.compute_circuit_sensitivity(circ, parameter_values) for circ in gst_circuits}
+        """ compute_circuit_sensitivity() for each circuit, keyed by the circuit's expanded gate sequence (computed for all the
+            circuits together) """
+        names = self._require_gate_set_model().parameter_names
+        outcome_labels, _, _, jacobian = self._probability_derivatives(gst_circuits, parameter_values)
+        return {tuple(circ.expanded_gates): {names[i]: dict(zip(outcome_labels, jacobian[i, c]))
+                                              for i in self._circuit_parameter_indices(circ)}
+                for c, circ in enumerate(gst_circuits)}
 
     def _circuit_shots(self, circuit: GstCircuit, N_shots: int | None) -> int:
         if N_shots is not None:
@@ -643,13 +608,14 @@ class GSTCircuitPlanner:
             raise ValueError(f"Circuit {circuit.build_circuit_string()} has no measurement data; pass N_shots for planned circuits.")
         return circuit.measurement_data.total_counts
 
-    def compute_circuit_fisher_information(self, circuit: GstCircuit, parameter_values: Vector | dict | None=None, N_shots: int | None=None,
-                                            include_hessian: bool=False) -> tuple[dict, Matrix]:
+    def compute_circuit_fisher_information(self, circuit: GstCircuit, parameter_values: Vector | dict | None=None,
+                                            N_shots: int | None=None) -> tuple[dict, Matrix]:
         """ Fisher information of a circuit's outcomes about the gate-set parameters, including the prep and POVM models.
 
-            I_ij = N sum_k (dp_k/dtheta_i)(dp_k/dtheta_j) / p_k   [ - N sum_k d2p_k/dtheta_i dtheta_j, if include_hessian ]
+            I_ij = N sum_k (dp_k/dtheta_i)(dp_k/dtheta_j) / p_k
 
-            The Hessian term sums to zero for a complete POVM (sum_k p_k = 1), so it is excluded by default.
+            (The second-derivative term of the observed information, - N sum_k d2p_k/dtheta_i dtheta_j, sums to zero for a
+            complete POVM, sum_k p_k = 1.) Only the parameters the circuit depends on are differentiated.
 
             - parameter_values: point of evaluation (vector or dictionary; unlisted parameters use their initial guesses).
             - N_shots: number of shots; defaults to the circuit's measurement data counts.
@@ -660,12 +626,8 @@ class GSTCircuitPlanner:
         gate_set_model = self._require_gate_set_model()
         names = gate_set_model.parameter_names
         N = self._circuit_shots(circuit, N_shots)
-        _, wrt, probs, jacobian, hessian = self._circuit_probability_derivatives(circuit, parameter_values, order=2 if include_hessian else 1)
-        p = np.clip(probs, NUMERICAL_EQUIVALENCE_THRESHOLD, 1. - NUMERICAL_EQUIVALENCE_THRESHOLD)
-
-        block = N * np.einsum('ik,jk->ij', jacobian / p, jacobian)
-        if include_hessian:
-            block -= N * hessian.sum(axis=-1)
+        _, wrt, probs, jacobian = self._probability_derivatives([circuit], parameter_values, self._circuit_parameter_indices(circuit))
+        block = N * np.einsum('ik,jk->ij', jacobian[:, 0] / probs[0], jacobian[:, 0])
 
         FI_matrix = np.zeros((len(names), len(names)))
         FI_matrix[np.ix_(wrt, wrt)] = block
@@ -673,16 +635,22 @@ class GSTCircuitPlanner:
         return FI_dict, FI_matrix
 
     def compute_design_fisher_information(self, gst_circuits: list[GstCircuit], parameter_values: Vector | dict | None=None,
-                                            N_shots: int | None=None, include_hessian: bool=False) -> tuple[dict, dict]:
-        """ Computes the Fisher information matrices for each circuit in the design (list of circuits).
-            Returns (Fisher information as a dictionary, Fisher information as a matrix)
+                                            N_shots: int | None=None) -> tuple[dict, dict]:
+        """ compute_circuit_fisher_information() for each circuit in the design, computed for all the circuits together
+            (compute_fisher_information_matrices), keyed by the circuit's expanded gate sequence (a repeated circuit appears once).
+            Returns (Fisher information as dictionaries {(name_i, name_j): I_ij}, Fisher information matrices)
         """
+        names = self._require_gate_set_model().parameter_names
+        matrices = self.compute_fisher_information_matrices(gst_circuits, parameter_values, N_shots=N_shots)
         fisher_information_as_dict = {}
         fisher_information_matrices = {}
-        for circ in gst_circuits:
+        for circ, matrix in zip(gst_circuits, matrices):
             key = tuple(circ.expanded_gates)
-            fisher_information_as_dict[key], fisher_information_matrices[key] = self.compute_circuit_fisher_information(
-                circ, parameter_values, N_shots=N_shots, include_hessian=include_hessian)
+            wrt = self._circuit_parameter_indices(circ)
+            block = matrix[np.ix_(wrt, wrt)]
+            fisher_information_matrices[key] = np.zeros_like(matrix)
+            fisher_information_matrices[key][np.ix_(wrt, wrt)] = block    # exactly zero outside the circuit's parameters
+            fisher_information_as_dict[key] = {(names[i], names[j]): block[a, b] for a, i in enumerate(wrt) for b, j in enumerate(wrt)}
         return fisher_information_as_dict, fisher_information_matrices
 
     def compute_design_eigenvalues_and_inverse_fisher_matrix(self, fisher_information_matrices: dict) -> tuple[dict, dict]:
@@ -712,30 +680,14 @@ class GSTCircuitPlanner:
 
                 I_ij = N sum_k (dp_k/dtheta_i)(dp_k/dtheta_j) / p_k
 
-            The same quantity as compute_circuit_fisher_information, computed for all the circuits together from the outcome
-            probabilities of the GST likelihood (gate_set_tomography.predict_circuit_probabilities: exact gate models, with the
-            circuit-noise average if any, and runs of a repeated gate composed as matrix powers), differentiated by finite
-            differences in every parameter. Each finite-difference step evaluates every circuit once, so the cost grows with
-            the number of parameters rather than the number of gates in the circuits; for many or long circuits this is much
-            faster than compute_design_fisher_information.
+            The same quantity as compute_circuit_fisher_information, computed for all the circuits together (see
+            _probability_derivatives: each finite-difference step evaluates every circuit once).
 
             - parameter_values: point of evaluation (vector or dictionary; unlisted parameters use their initial guesses).
             - N_shots: shots per circuit; defaults to each circuit's measurement data counts.
         """
-        # Imported here: the planner is a design tool and only needs the GST module for its probabilities
-        from ionsim.gate_set_tomography import predict_circuit_probabilities
-        gate_set_model = self._require_gate_set_model()
-        theta = gate_set_model.parse_theta(parameter_values)
         shots = np.array([self._circuit_shots(circ, N_shots) for circ in gst_circuits], dtype=float)
-        outcome_labels = list(gate_set_model.measurement_effects(theta).keys())
-
-        def probabilities(x):                                                    # (n_circuits, n_outcomes)
-            predicted = predict_circuit_probabilities(gst_circuits, gate_set_model, x)
-            return np.array([[p[label] for label in outcome_labels] for p in predicted])
-
-        p0, jacobian, _ = finite_difference_derivatives(probabilities, theta, order=1,
-                                                        evaluator_tolerance=self.evaluator_tolerance,
-                                                        bounds=gate_set_model.layout['bounds'])
+        _, _, p0, jacobian = self._probability_derivatives(gst_circuits, parameter_values)
         # jacobian: (n_parameters, n_circuits, n_outcomes)
         return shots[:, None, None] * np.einsum('ick,jck,ck->cij', jacobian, jacobian, 1. / p0)
 
