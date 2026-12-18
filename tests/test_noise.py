@@ -76,19 +76,26 @@ class TestNoise(unittest.TestCase):
         with self.assertRaises(IonSimError):        # ... with a positive value
             scaled.realizations(standard_deviation=0.)
 
-    def test_partial_pdf(self):
-        """ A custom pdf given as functools.partial: its keyword arguments are the variable pdf parameters, positional
-            arguments stay fixed; the realizations match the equivalent named pdf """
-        def two_sided(x, center, width):
+    def test_custom_pdf(self):
+        """ from_custom_pdf: the given pdf parameters are variable, the pdf's other arguments stay at their defaults; the
+            realizations match the equivalent named pdf """
+        def two_sided(x, width, center=0.):
             return 0.5 * (_gaussian(x, width, -center) + _gaussian(x, width, center))
         grid = np.linspace(-6, 6, 25)
-        noise = Noise('z', partial(two_sided, 0., width=0.2), grid, domain_scale_parameter='width')
-        self.assertEqual(noise.pdf_parameters, {'width': 0.2})             # center (positional) is fixed
+        noise = Noise.from_custom_pdf('z', two_sided, {'width': 0.2}, grid, domain_scale_parameter='width')
+        self.assertEqual(noise.pdf_parameters, {'width': 0.2})             # center (not given) is fixed
         named = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_scale_parameter='standard_deviation')
         for a, b in zip(noise.realizations(width=0.3), named.realizations(standard_deviation=0.3)):
             np.testing.assert_allclose(a, b, rtol=1e-12)
-        with self.assertRaises(IonSimError):
+        with self.assertRaises(IonSimError):        # a fixed argument cannot be varied
             noise.probability_density(0., center=1.)
+        with self.assertRaises(IonSimError):        # pdf parameters must be arguments of the pdf
+            Noise.from_custom_pdf('z', two_sided, {'sigma': 0.2}, grid)
+
+        # Equivalent: the pdf given directly as functools.partial (what from_custom_pdf stores)
+        direct = Noise('z', partial(two_sided, width=0.2), grid, domain_scale_parameter='width')
+        for a, b in zip(direct.realizations(width=0.3), noise.realizations(width=0.3)):
+            np.testing.assert_allclose(a, b, rtol=0)
 
     def test_unparameterized_pdf(self):
         """ Noise built from a plain pdf(x) has no variable distribution parameters """

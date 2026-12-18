@@ -51,7 +51,8 @@ class Noise:
 
         - parameter_name: the fluctuating function parameter.
         - probability_density_function: pdf(x) of the displacement x of the parameter. To make parameters of the distribution
-            variable, give the pdf as functools.partial(pdf, **pdf_parameters), e.g. probability_density(x, **pdf_parameters). 
+            variable, build the noise with from_named_pdf or from_custom_pdf, which store the pdf as
+            functools.partial(pdf, **pdf_parameters); probability_density(x, **pdf_parameters) evaluates it at other values. 
         - domain_arguments: quadrature grid of displacements, in units of the domain scale parameter if one is set.
         - domain_scale_parameter: optional pdf parameter (such as 'standard_deviation') that domain_arguments are in units of, so
             that the grid scales with the distribution's width as the width is varied. If None, domain_arguments are absolute
@@ -75,12 +76,28 @@ class Noise:
     @classmethod
     def from_named_pdf(cls, parameter_name: str, pdf_name: str, pdf_parameters: dict[str, float],
             domain_arguments: Vector, domain_scale_parameter: str | None = None):
-        """Build noise for a function parameter from the name of its probability density function ('gaussian',
-            'exponential', 'box'), e.g. pdf_parameters = {'standard_deviation': 0.1}. The pdf parameters given are variable."""
+        """ Build noise for a function parameter from the name of its probability density function. The pdf parameters given are variable."""
         if pdf_name not in _PROBABILITY_DENSITY_FUNCTIONS:
             raise IonSimError(f"Unknown pdf {pdf_name!r}; available: {list(_PROBABILITY_DENSITY_FUNCTIONS)}.")
-        pdf = partial(_PROBABILITY_DENSITY_FUNCTIONS[pdf_name], **pdf_parameters)
-        return cls(parameter_name, pdf, domain_arguments, domain_scale_parameter)
+        return cls.from_custom_pdf(parameter_name, _PROBABILITY_DENSITY_FUNCTIONS[pdf_name], pdf_parameters, domain_arguments,
+                                   domain_scale_parameter)
+
+    @classmethod
+    def from_custom_pdf(cls, parameter_name: str, pdf: Callable, pdf_parameters: dict[str, float], domain_arguments: Vector,
+            domain_scale_parameter: str | None = None):
+        """ Build noise from a probability density function pdf(x, **pdf_parameters) of the displacement x and named
+            parameters, e.g.
+                def two_sided(x, width, center=0.05):
+                    ...
+                Noise.from_custom_pdf('theta', two_sided, {'width': 0.01}, np.linspace(-6, 6, 41), domain_scale_parameter='width')
+
+            The pdf parameters given are variable while the pdf's other arguments stay at their defaults."""
+        try:
+            inspect.signature(pdf).bind_partial(None, **pdf_parameters)
+        except TypeError as error:
+            raise IonSimError(f"pdf_parameters {list(pdf_parameters)} must be keyword arguments of the pdf {pdf!r}, after the "
+                              f"displacement x: {error}.") from None
+        return cls(parameter_name, partial(pdf, **pdf_parameters), domain_arguments, domain_scale_parameter)
 
     @property
     def pdf_parameters(self) -> dict[str, float]:
@@ -115,8 +132,7 @@ class Noise:
             return xs
         scale = {**self.pdf_parameters, **pdf_parameters}[self.domain_scale_parameter]
         if not np.isfinite(scale) or scale <= 0.:
-            raise IonSimError(f"The domain scale {self.domain_scale_parameter!r} must be positive and finite; received {scale}. "
-                              f"(For a fitted width, bound it away from zero, e.g. bounds=(1e-4, 10.).)")
+            raise IonSimError(f"The domain scale {self.domain_scale_parameter!r} must be positive and finite; received {scale}. ")
         return scale * xs
 
     def quadrature_weights(self, **pdf_parameters) -> np.ndarray:
