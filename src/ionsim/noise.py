@@ -57,11 +57,6 @@ class Noise:
         - domain_scale_parameter: optional pdf parameter (such as 'standard_deviation') that domain_arguments are in units of, so
             that the grid scales with the distribution's width as the width is varied. If None, domain_arguments are absolute
             displacements.
-
-        Realizations: the grid defines a finite set of noise realizations, the displacements x_k (displacements()) with
-        weights w_k (quadrature_weights()) proportional to pdf(x_k) times the trapezoid-rule weights of the grid and normalized
-        to sum to 1 (so a grid that truncates the distribution represents the distribution conditioned on the grid's range).
-        average_function(f) is the noise average sum_k w_k f(x_k), which approximates the integral of pdf(x) f(x) dx.
     """
     parameter_name: str
     probability_density_function: Callable
@@ -105,10 +100,6 @@ class Noise:
         pdf = self.probability_density_function
         return dict(pdf.keywords) if isinstance(pdf, partial) else {}
 
-    def argument_name(self, pdf_parameter: str) -> str:
-        """Name of a pdf parameter as an argument of a function that varies it, e.g. 'theta_noise_standard_deviation'."""
-        return f"{self.parameter_name}_noise_{pdf_parameter}"
-
     def _check_pdf_parameters(self, pdf_parameters: dict):
         unknown = set(pdf_parameters) - set(self.pdf_parameters)
         if unknown:
@@ -117,11 +108,9 @@ class Noise:
 
     def probability_density(self, x: float, **pdf_parameters) -> float:
         """Probability density of displacement x, optionally at other values of the pdf parameters."""
-        if not pdf_parameters:
-            return self.probability_density_function(x)
         self._check_pdf_parameters(pdf_parameters)
-        pdf = self.probability_density_function
-        return pdf.func(x, *pdf.args, **{**pdf.keywords, **pdf_parameters})
+        # keyword arguments at the call override those bound in a functools.partial pdf
+        return self.probability_density_function(x, **pdf_parameters)
 
     def displacements(self, **pdf_parameters) -> np.ndarray:
         """Quadrature grid of displacements x_k: domain_arguments, times the domain scale parameter's value if one is set,
@@ -142,21 +131,15 @@ class Noise:
         xs = self.displacements(**pdf_parameters)
         weights = trapezoid_weights(xs)
         weights *= np.array([self.probability_density(x, **pdf_parameters) for x in xs], dtype=float)
-        # Normalize weights (after including the density, so that they sum to 1):
+        # Normalize weights: 
         total = weights.sum()
         if not total > NUMERICAL_EQUIVALENCE_THRESHOLD:
             raise IonSimError('The probability density function of the noise is zero at every domain argument.')
         return weights / total
 
-    def realizations(self, **pdf_parameters) -> tuple[np.ndarray, np.ndarray]:
-        """The noise realizations: (displacements x_k, weights w_k), optionally at other values of the pdf parameters. The
-            noise average of f is sum_k w_k f(x_k); for quasistatic noise, every gate of a circuit takes the same x_k in a shot."""
-        return self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters)
-
     def average_function(self, function: Callable[[float], Any], **pdf_parameters) -> np.ndarray | float | complex:
         """ Average function(x) over the noisy variable x, sum_k w_k function(x_k) optionally at other values of the pdf parameters.""" 
-        xs, weights = self.realizations(**pdf_parameters)
-        return weighted_sum(function, xs, weights)
+        return weighted_sum(function, self.displacements(**pdf_parameters), self.quadrature_weights(**pdf_parameters))
 
     def add_noise_to_matrix_function(self, matrix_function: Callable):
         """Replace a function with one averaged over the noisy parameter."""

@@ -17,6 +17,11 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.noise import Noise, _gaussian
 from ionsim.testing import assert_array_close
 
+def realizations(noise, **pdf_parameters):
+    """ (displacements, quadrature weights) of a noise at the same pdf parameters """
+    return noise.displacements(**pdf_parameters), noise.quadrature_weights(**pdf_parameters)
+
+
 class TestNoise(unittest.TestCase):
 
     def setUp(self):
@@ -48,7 +53,6 @@ class TestNoise(unittest.TestCase):
     def test_pdf_parameters(self):
         """ The distribution's parameters are stored and can be varied """
         self.assertEqual(self.noise.pdf_parameters, {'standard_deviation': 1, 'mean': 0})
-        self.assertEqual(self.noise.argument_name('standard_deviation'), 'z_noise_standard_deviation')
         # density with a different standard deviation
         sigma = 2.
         expected = np.exp(-0.5**2/(2*sigma**2)) / np.sqrt(2*np.pi*sigma**2)
@@ -74,7 +78,7 @@ class TestNoise(unittest.TestCase):
         with self.assertRaises(IonSimError):        # the scale must be a pdf parameter
             Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 1.}, self.dzs, domain_scale_parameter='width')
         with self.assertRaises(IonSimError):        # ... with a positive value
-            scaled.realizations(standard_deviation=0.)
+            scaled.displacements(standard_deviation=0.)
 
     def test_custom_pdf(self):
         """ from_custom_pdf: the given pdf parameters are variable, the pdf's other arguments stay at their defaults; the
@@ -85,7 +89,7 @@ class TestNoise(unittest.TestCase):
         noise = Noise.from_custom_pdf('z', two_sided, {'width': 0.2}, grid, domain_scale_parameter='width')
         self.assertEqual(noise.pdf_parameters, {'width': 0.2})             # center (not given) is fixed
         named = Noise.from_named_pdf('z', 'gaussian', {'standard_deviation': 0.2}, grid, domain_scale_parameter='standard_deviation')
-        for a, b in zip(noise.realizations(width=0.3), named.realizations(standard_deviation=0.3)):
+        for a, b in zip(realizations(noise, width=0.3), realizations(named, standard_deviation=0.3)):
             np.testing.assert_allclose(a, b, rtol=1e-12)
         with self.assertRaises(IonSimError):        # a fixed argument cannot be varied
             noise.probability_density(0., center=1.)
@@ -94,7 +98,7 @@ class TestNoise(unittest.TestCase):
 
         # Equivalent: the pdf given directly as functools.partial (what from_custom_pdf stores)
         direct = Noise('z', partial(two_sided, width=0.2), grid, domain_scale_parameter='width')
-        for a, b in zip(direct.realizations(width=0.3), noise.realizations(width=0.3)):
+        for a, b in zip(realizations(direct, width=0.3), realizations(noise, width=0.3)):
             np.testing.assert_allclose(a, b, rtol=0)
 
     def test_unparameterized_pdf(self):

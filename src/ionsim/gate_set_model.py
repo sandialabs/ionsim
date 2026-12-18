@@ -51,11 +51,10 @@ class GateSetModel:
         The same object is given to the GST solvers and to GSTCircuitPlanner so that the analysis and the circuit design /
         Fisher information use identical parameters.
 
-        Circuit-level (quasistatic) noise (optional): add_circuit_noise() declares a Noise on a gate argument, e.g. a fractional
-        Rabi-rate error, that fluctuates from shot to shot but is the same in every gate of a circuit in a shot. The parameters of
-        its distribution (e.g. the standard deviation) become GST parameters, and circuit outcome probabilities are averaged over
-        the noise realizations (Noise.realizations) with every listed gate displaced by the same realization; see
-        add_circuit_noise().
+        Circuit-level (quasistatic) noise (optional): declares a Noise on a gate argument that fluctuates from shot to shot 
+            but is the same in every gate of a circuit in a shot. The parameters of its distribution (e.g. the standard deviation) 
+            become GST parameters, and circuit outcome probabilities are averaged over the noise realizations with every listed gate 
+                displaced by the same realization. 
 
         Interpolated gate models (optional): for gate models that are expensive to evaluate, interpolate_gate_model() builds a
         cubic-spline interpolation of the model's process matrix on a grid of its parameters (GateInterpolator). The GST solvers
@@ -191,7 +190,6 @@ class GateSetModel:
 
             Examples:
                 gate_set_model.set_parameter("SPAM_error_probability", model="shared", guess=1e-4, bounds=(0., 1.))
-                gate_set_model.set_parameter("amplitude_noise_strength", model="shared", guess=0.01, bounds=(1e-4, 10.))
                 gate_set_model.set_parameter("phi_error", model="MS:0:1", guess=0., bounds=(0., np.pi/16))
         """
         if not isinstance(name, str):
@@ -483,12 +481,12 @@ class GateSetModel:
                           bounds: tuple | dict | None=None):
         """ Add circuit-level (quasistatic) noise: the gate argument noise.parameter_name is displaced by a random amount x
             drawn from the noise's distribution once per shot (circuit execution), the same x in every gate in `models`. Circuit
-            outcome probabilities are then averaged over the noise realizations (Noise.realizations):
+            outcome probabilities are then averaged over the noise realizations (circuit_noise_realizations):
                 p(circuit) = sum_k w_k p(circuit | every noisy gate displaced by x_k),
             which is not a product of noise-averaged gates (that would describe the noise as Markovian).
 
             - noise: Its variable pdf parameters (Noise.pdf_parameters, e.g. from Noise.from_named_pdf) become GST parameters. 
-                    A grid that scales with the width (domain_scale_parameter) keeps the quadrature accurate as the width is fitted. 
+                    A grid that scales with the width keeps the quadrature accurate as the width is fitted. 
             - models: labels of the gates sharing the noise, e.g. ['Gxpi2:0', 'Gypi2:0'] (gates driven by the same laser).
                 Default: every gate with an argument named noise.parameter_name.
             - guess, bounds: initial guess and (lower, upper) bounds of the distribution's parameters, which become GST
@@ -526,7 +524,8 @@ class GateSetModel:
 
         # Check for naming collisions 
         pdf_parameters = list(noise.pdf_parameters) 
-        argument_names = [noise.argument_name(p) for p in pdf_parameters]
+        # GST parameter names of the pdf parameters, e.g. 'amplitude_offset_noise_standard_deviation'
+        argument_names = [f"{noise.parameter_name}_noise_{p}" for p in pdf_parameters]
         collisions = [a for a in argument_names if any(a in names for names in self._model_parameter_names.values())]
         if collisions:
             raise ValueError(f"The noise parameter name(s) {collisions} are also model arguments; rename the noisy parameter.")
@@ -593,8 +592,9 @@ class GateSetModel:
         return dict(zip(self._circuit_noise['pdf_parameters'], self.model_parameters(theta, CIRCUIT_NOISE)))
 
     def circuit_noise_realizations(self, theta: Vector) -> tuple[np.ndarray, np.ndarray]:
-        """ (displacements x_k, weights w_k) of the circuit noise at theta's distribution parameters (Noise.realizations) """
-        return self.circuit_noise.realizations(**self.circuit_noise_parameters(theta))
+        """ The circuit noise's realizations (displacements x_k, weights w_k) at theta's distribution parameters."""
+        pdf_parameters = self.circuit_noise_parameters(theta)
+        return self.circuit_noise.displacements(**pdf_parameters), self.circuit_noise.quadrature_weights(**pdf_parameters)
 
     def displaced_model_parameters(self, theta: Vector, gate: str | GstGate, displacement: float=0.) -> Vector:
         """ A gate's arguments at theta, with its circuit-noise argument (if any) displaced by `displacement` """
@@ -632,13 +632,8 @@ class GateSetModel:
 
     def interpolate_gate_model(self, gate: str, grid_axes: dict | None=None, interpolator: GateInterpolator | None=None,
                                basis=None) -> GateInterpolator:
-        """ Use a cubic-spline interpolation of a gate model's process matrix in the GST solvers and the circuit planner.
-
-            Worthwhile when the gate model is expensive to evaluate (e.g. Hamiltonian / Lindbladian simulations): the model is
-            evaluated once per grid point, and each later evaluation interpolates. Choose the grid to cover the relevant
-            parameter values (e.g. around reference values used for circuit planning) and set the parameters' bounds
-            (set_parameter) within the grid, so that the solvers stay on it. Outside the grid, the exact model is used
-            (with a warning). Check the accuracy with gate_interpolation_error().
+        """ Use a cubic-spline interpolation of a gate model's process matrix in the GST solvers and the circuit planner over a grid.
+            Outside the grid, the exact model is used. 
 
             - gate: gate label, e.g. 'MS:0:1'.
             - grid_axes: {argument name: 1D increasing array of grid values} for every argument of the gate model, e.g.
@@ -728,7 +723,7 @@ class GateSetModel:
 
     def gate_interpolation_error(self, gate: str, n_samples: int=50, rng: np.random.Generator | int | None=None) -> float:
         """ Largest absolute difference between the interpolated and exact process matrix elements, at n_samples random
-            points of the interpolation grid's domain (each point costs one exact model evaluation). """
+            points of the interpolation grid's domain. """
         key = self._key_as_gst_gate(gate)
         if key not in self._gate_interpolators:
             raise ValueError(f"Gate {gate!r} has no interpolated model; see interpolate_gate_model().")

@@ -42,7 +42,7 @@ class TestNoiseRealizations(unittest.TestCase):
 
     def test_realizations_and_average(self):
         noise = gaussian_noise(0.1, 21, 5.)
-        xs, weights = noise.realizations()
+        xs, weights = noise.displacements(), noise.quadrature_weights()
         np.testing.assert_allclose(xs, 0.1 * np.linspace(-5, 5, 21))
         self.assertAlmostEqual(weights.sum(), 1., places=14)
         np.testing.assert_allclose(noise.quadrature_weights(), weights)
@@ -56,11 +56,11 @@ class TestNoiseRealizations(unittest.TestCase):
     def test_realizations_follow_the_width(self):
         """ With domain_scale_parameter, the realizations at another width are the scaled grid with the same weights """
         noise = gaussian_noise(0.2, 21, 5.)
-        xs, weights = noise.realizations(standard_deviation=0.3)
+        xs, weights = noise.displacements(standard_deviation=0.3), noise.quadrature_weights(standard_deviation=0.3)
         np.testing.assert_allclose(xs, 0.3 * np.linspace(-5, 5, 21), rtol=1e-14)
         np.testing.assert_allclose(weights, noise.quadrature_weights(), rtol=1e-12)
         with self.assertRaises(IonSimError):         # zero width
-            noise.realizations(standard_deviation=0.)
+            noise.displacements(standard_deviation=0.)
 
 
 class TestCircuitNoise(unittest.TestCase):

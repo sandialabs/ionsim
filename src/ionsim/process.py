@@ -884,7 +884,7 @@ class Circuit_Process_Matrix_Function():
         add_noise = self.noise is not None and any(orig == self.noise.parameter_name for _, orig in self._param_map.values())
         if add_noise:
             for pdf_parameter, value in self.noise.pdf_parameters.items():   # none for a plain pdf
-                default_name = self.noise.argument_name(pdf_parameter)
+                default_name = f"{self.noise.parameter_name}_noise_{pdf_parameter}"
                 circuit_name = parameter_names.pop(default_name, default_name)
                 if circuit_name in self._parameters:
                     raise ValueError(f"Noise parameter name {circuit_name!r} collides with a gate parameter; rename it with parameter_names.")
