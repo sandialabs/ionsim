@@ -46,7 +46,7 @@ class AdiabaticEliminator:
 
         Approximations, each reported in a property and compared with validity_threshold:
             - the expansion parameter |v / D| (max_perturbation_ratio);
-            - diagonal terms a e^{-iwt} + c.c. oscillating at a beat rate w may be replaced by their time average, which
+            - diagonal terms a e^{-iwt} + c.c. oscillating at a beat rate w may be replaced by zero (their time average), which
               neglects phase excursions epsilon = 2|a| / w (averaged_out_shifts, modulated_shifts);
             - scattering amplitudes are grouped by the frequency of the emitted photon, which does not depend on the
               frame, and added coherently within a group; groups at different frequencies are separate Lindblad operators
@@ -191,7 +191,7 @@ class AdiabaticEliminator:
 
     @property
     def averaged_out_shifts(self) -> list[dict]:
-        """ Oscillating diagonal terms a e^{-iwt} + c.c. removed by time averaging (their average is zero), each a dict
+        """ Oscillating diagonal terms a e^{-iwt} + c.c. removed because their time averag is zero, each a dict
             with keys 'state' (reduced state), 'amplitude' (a, rad/s), 'rate' (w, rad/s, in the frame) and 'epsilon'
             (2|a| / w, the phase excursion neglected). """
         return [dict(term) for term in self._averaged_out_shifts]
