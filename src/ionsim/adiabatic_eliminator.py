@@ -66,9 +66,10 @@ class AdiabaticEliminator:
             - validity_threshold: largest accepted value of the small parameters of the approximations (class docstring).
             - time_average_oscillating_shifts: None (default) time-averages an oscillating diagonal term only if
                 epsilon <= validity_threshold and keeps it as a modulated energy shift otherwise; True averages all of them
-                (warning for epsilon > validity_threshold); False keeps all of them.
-            - rwa_rate_cutoff: if given (rad/s), drop effective Hamiltonian terms faster than this, e.g. cross terms of two
-                Raman beams near twice the qubit frequency, which make the effective model stiff (see dropped_fast_terms).
+                (warning for epsilon > validity_threshold); False keeps all of them, except those faster than rwa_rate_cutoff.
+            - rwa_rate_cutoff: if given (rad/s), drop effective couplings faster than this, e.g. cross terms of two Raman
+                beams near twice the qubit frequency, which make the effective model stiff (see dropped_fast_couplings);
+                oscillating diagonal terms faster than this are always time-averaged (averaged_out_shifts).
         """
         for name, value, expected in (('full_hamiltonian', full_hamiltonian, Hamiltonian), ('full_dissipator', full_dissipator, Dissipator)):
             if not (isinstance(value, expected) or (name == 'full_dissipator' and value is None)):
@@ -113,7 +114,7 @@ class AdiabaticEliminator:
 
         # 7. Build effective Hamiltonian: terms among kept states plus the second-order terms
         (self._effective_hamiltonian, self._light_shift_operator, self._averaged_out_shifts, self._modulated_shifts,
-         self._dropped_fast_terms) = self._build_effective_hamiltonian(full_hamiltonian, unchanged_operators, couplings_with_denominators)
+         self._dropped_fast_couplings) = self._build_effective_hamiltonian(full_hamiltonian, unchanged_operators, couplings_with_denominators)
 
         # 8. Build effective dissipator: scattering through eliminated states plus decay among kept states
         (self._effective_dissipator, self._scattering_matrices_by_frequency, self._dropped_counter_rotating_scattering_rates,
@@ -191,9 +192,11 @@ class AdiabaticEliminator:
 
     @property
     def averaged_out_shifts(self) -> list[dict]:
-        """ Oscillating diagonal terms a e^{-iwt} + c.c. removed because their time averag is zero, each a dict
-            with keys 'state' (reduced state), 'amplitude' (a, rad/s), 'rate' (w, rad/s, in the frame) and 'epsilon'
-            (2|a| / w, the phase excursion neglected). """
+        """ Oscillating diagonal terms a e^{-iwt} + c.c. removed because their oscillations are fast with respect to 
+            their own amplitude: 2 |a| / rate << 1.
+
+            Returns a list of dicts with 'state', 'amplitude' (rad/s), 'rate' (w, rad/s, in the frame) and 'epsilon' (2|a| / rate). 
+        """
         return [dict(term) for term in self._averaged_out_shifts]
 
     @property
@@ -209,12 +212,12 @@ class AdiabaticEliminator:
         return self._max_secular_ratio
 
     @property
-    def dropped_fast_terms(self) -> list[dict]:
-        """ Terms amplitude e^{-i rate t} |row_state><column_state| of the effective Hamiltonian dropped because |rate| >
-            rwa_rate_cutoff, each a dict with keys 'row_state', 'column_state' (reduced states, row_state first in
-            reduced_basis), 'amplitude' (rad/s) and 'frame_shifted_rate' (rad/s: the rate in the rotating frame, which is
-            what rwa_rate_cutoff is compared with). Each term's Hermitian conjugate was dropped too and is not listed. """
-        return [dict(term) for term in self._dropped_fast_terms]
+    def dropped_fast_couplings(self) -> list[dict]:
+        """ Couplings dropped from the effective Hamiltonian because |rate| > rwa_rate_cutoff. 
+            Each item is a dict with keys 'row_state', 'column_state' (reduced states, row_state first in reduced_basis), 
+                'amplitude' (rad/s) and 'frame_shifted_rate'. Each coupling's Hermitian conjugate was dropped too and is not listed. 
+        """
+        return [dict(term) for term in self._dropped_fast_couplings]
 
     @property
     def dropped_counter_rotating_scattering_rates(self) -> Vector:
@@ -462,7 +465,7 @@ class AdiabaticEliminator:
 
     def _build_effective_hamiltonian(self, hamiltonian: Hamiltonian, unchanged_operators: list[Operator], couplings_with_denominators: dict) -> tuple:
         """ H_eff (class docstring). Returns (effective Hamiltonian, light-shift operator, averaged-out shifts, modulated
-            shifts, dropped fast terms). """
+            shifts, dropped fast couplings). """
         reduced_basis, reduced_states = self._reduced_basis, self._reduced_basis.states
         reduced_frame_energies = [float(hamiltonian.rotating_frame_energies[p]) for p in self._P]
         reduced_index, n_kept = self._full_to_reduced_basis_index_map, len(self._P)
@@ -486,27 +489,27 @@ class AdiabaticEliminator:
                     key = (row, column, _rate_as_key(bare_rate, distinct_bare_rates, resolution))
                     second_order_terms[key] = second_order_terms.get(key, 0.) + amplitude
 
-        # Sort them into light shifts (static diagonal terms), oscillating shifts (dynamic diagonal terms), couplings (off-diagonal terms) and dropped fast terms. 
+        # Sort them into light shifts (static diagonal terms), oscillating shifts (dynamic diagonal terms), couplings (off-diagonal terms) and dropped fast couplings. 
         #   For a diagonal term, the "bare" rate is the rate in the frame.
         light_shifts = np.zeros(n_kept)
         second_order_couplings = {}  # bare rate -> list of Coupling, one CouplingOperator each
-        averaged_out_shifts, modulated_shifts, dropped_fast_terms = [], [], []
+        averaged_out_shifts, modulated_shifts, dropped_fast_couplings = [], [], []
         for (row, column, bare_rate), amplitude in second_order_terms.items():
             if abs(amplitude) < SMALLEST_ENERGY_SCALE:
                 continue
             rate = bare_rate + reduced_frame_energies[row] - reduced_frame_energies[column]  # in the frame
-            # Drop the term if the rate is above the rotating wave approximation (rwa) cutoff 
-            if rwa_rate_cutoff is not None and abs(rate) > rwa_rate_cutoff:
-                if row != column or rate > 0.:  # report each diagonal c.c. pair once
-                    dropped_fast_terms.append({'row_state': reduced_states[row], 'column_state': reduced_states[column],
-                                               'amplitude': amplitude, 'frame_shifted_rate': rate})
-                continue
+            # Faster than the rotating wave approximation (rwa) cutoff: couplings are dropped, diagonal terms averaged out
+            fast = rwa_rate_cutoff is not None and abs(rate) > rwa_rate_cutoff
 
-            # Build CouplingOperator 
+            # Build CouplingOperator
             if row != column:
-                second_order_couplings.setdefault(bare_rate, []).append(Coupling(
-                    row_state=reduced_states[row], column_state=reduced_states[column], strength=amplitude,
-                    oscillation_rate=bare_rate))
+                if fast:
+                    dropped_fast_couplings.append({'row_state': reduced_states[row], 'column_state': reduced_states[column],
+                                                   'amplitude': amplitude, 'frame_shifted_rate': rate})
+                else:
+                    second_order_couplings.setdefault(bare_rate, []).append(Coupling(
+                        row_state=reduced_states[row], column_state=reduced_states[column], strength=amplitude,
+                        oscillation_rate=bare_rate))
 
             # For light shifts, use static light shift if the rate is not resolved (same as zero rate) 
             #   Dynamics light shifts are treated using time averaging or a modulation function  
@@ -514,8 +517,8 @@ class AdiabaticEliminator:
                 light_shifts[row] += np.real(amplitude)
             elif rate > 0.:  # the term at -rate is its complex conjugate
                 epsilon = 2. * abs(amplitude) / rate  # phase excursion neglected by time-averaging
-                average = (epsilon <= validity_threshold if time_average_oscillating_shifts is None
-                           else time_average_oscillating_shifts)
+                average = fast or (epsilon <= validity_threshold if time_average_oscillating_shifts is None
+                                   else time_average_oscillating_shifts)
                 shift_term = {'state': reduced_states[row], 'amplitude': amplitude, 'rate': rate, 'epsilon': epsilon}
                 if average:
                     averaged_out_shifts.append(shift_term)
@@ -539,7 +542,7 @@ class AdiabaticEliminator:
 
         # Build and return effective Hamiltonian model  
         effective_hamiltonian = Hamiltonian(reduced_basis, output_operators, reduced_frame_energies, hamiltonian.sparse)
-        return effective_hamiltonian, light_shift_operator, averaged_out_shifts, modulated_shifts, dropped_fast_terms
+        return effective_hamiltonian, light_shift_operator, averaged_out_shifts, modulated_shifts, dropped_fast_couplings
 
     def _build_effective_dissipator(self, dissipator: Dissipator | None, lindblad_channels: list, unchanged_lindblad: list,
                                     couplings_with_denominators: dict) -> tuple:

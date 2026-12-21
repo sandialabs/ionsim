@@ -161,16 +161,22 @@ class TestLambdaSystem(unittest.TestCase):
             AdiabaticEliminator(H_slow, [self.e], time_average_oscillating_shifts='drop')
 
     def test_rwa_cutoff(self):
-        """ With each laser also driving the other leg, the effective Hamiltonian gains cross terms at about twice the
-            ground splitting; rwa_rate_cutoff drops (and reports) them, leaving the resonant Raman coupling. """
+        """ With each laser also driving the other leg, the effective Hamiltonian gains cross terms at about once and twice
+            the ground splitting; rwa_rate_cutoff drops (and reports) the fast couplings, leaving the resonant Raman
+            coupling, and time-averages the fast diagonal terms, as without the cutoff. """
         operators = [self.coupling_operator(0, self.Omega1, self.omega1), self.coupling_operator(1, self.Omega2, self.omega2),
                      self.coupling_operator(1, self.Omega1, self.omega1), self.coupling_operator(0, self.Omega2, self.omega2)]
         H = Hamiltonian(self.basis, operators, self.frame)
         full = AdiabaticEliminator(H, [self.e])
         cut = AdiabaticEliminator(H, [self.e], rwa_rate_cutoff=TPI * 1e9)
-        self.assertEqual(full.dropped_fast_terms, [])
+        self.assertEqual(full.dropped_fast_couplings, [])
+        averaged = lambda model: [(term['state'].name, term['rate']) for term in model.averaged_out_shifts]
+        self.assertEqual(len(cut.averaged_out_shifts), 2)
+        self.assertEqual(averaged(cut), averaged(full))
+        cut_keeping_shifts = AdiabaticEliminator(H, [self.e], rwa_rate_cutoff=TPI * 1e9, time_average_oscillating_shifts=False)
+        self.assertEqual((averaged(cut_keeping_shifts), cut_keeping_shifts.modulated_shifts), (averaged(full), []))
         splitting = self.E[1] - self.E[0]
-        fast_rates = sorted(abs(term['frame_shifted_rate']) for term in cut.dropped_fast_terms)
+        fast_rates = sorted(abs(term['frame_shifted_rate']) for term in cut.dropped_fast_couplings)
         self.assertGreater(len(fast_rates), 0)
         for rate in fast_rates:
             self.assertTrue(abs(rate / splitting - 1.) < 0.01 or abs(rate / (2. * splitting) - 1.) < 0.01, rate / splitting)
@@ -432,7 +438,10 @@ class TestYb355(unittest.TestCase):
         H = Hamiltonian(self.basis, operators, self.frame)
         D = DissipatorSpontaneousEmission.from_atomic_structure_data(self.basis, self.ground, self.excited, self.frame, coherent_channels=True)
         effective_model = AdiabaticEliminator(H, self.excited, D, rwa_rate_cutoff=TPI * 1e13)
-        self.assertGreater(len(effective_model.dropped_fast_terms), 0)  # co x counter-rotating cross terms near 2 omega
+        # co x counter-rotating cross terms near 2 omega are diagonal: time-averaged, one per ground state, not dropped
+        self.assertEqual(effective_model.dropped_fast_couplings, [])
+        self.assertEqual(len(effective_model.averaged_out_shifts), 4)
+        self.assertTrue(all(term['rate'] > TPI * 1e13 for term in effective_model.averaged_out_shifts))
         rotating_wave, counter, _ = self.closed_forms()
         rwa = self.results[True]
         self.assertAlmostEqual(np.mean(light_shift_vector(effective_model)) / (rotating_wave + counter), 1., delta=1e-4)
