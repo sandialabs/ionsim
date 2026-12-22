@@ -19,7 +19,7 @@ from ionsim.degree_of_freedom import AtomicStructure
 from ionsim.basis import StandardBasis 
 from ionsim.atomic_internal_energy_level import (
     compute_dipole_amplitude, reduced_dipole_matrix_element, reduced_quadrupole_matrix_element, LSFineLevel, LSHyperfineLevel, LSBackGoudsmitLevel, LSPaschenBackLevel,
-    J1L2HyperfineLevel, electric_multipole_order, reduced_matrix_element_sign,
+    J1L2HyperfineLevel, electric_multipole_order, reduced_matrix_element_sign, _uncoupled_components,
 )
 from ionsim.lindbladian import DissipatorSpontaneousEmission 
 from ionsim.ionsim_error import IonSimError
@@ -132,6 +132,54 @@ class TestQuantumNumberSpecification(unittest.TestCase):
                   for b in (0., 1.)]
         self.assertIsNotNone(levels[0].gj)
         self.assertAlmostEqual(levels[0].gj, levels[1].gj, places=12)
+
+
+class TestFieldMixedEigenstates(unittest.TestCase):
+    """Levels built at nonzero magnetic field carry their true eigenstates (eigenstate_components), used by dipole amplitudes."""
+
+    def test_second_order_couplings_at_intermediate_field(self):
+        """171Yb 1S0 -> 3P1 -> 1S0 at 518 G, 5 GHz below F = 1/2: the light shifts and Raman couplings sum_e a_e a'_e / Delta_e equal the
+            resolvent of the 3P1 hyperfine + Zeeman matrix in the |mJ, mI> basis. Pure |F, mF> states are off by 5% of the largest one.
+
+            1S0 has J = 0, so light with component q takes |mI> to |mJ = q, mI>, with amplitude 1/sqrt(3) for every q. """
+        B = 518.
+        atom = AtomicStructure.from_species(species='171Yb', term_symbols=['S0', 'P1'], magnetic_field=B)
+        ground = {level.mf: level for level in atom.energy_levels if level.term_symbol == 'S0'}
+        excited = [level for level in atom.energy_levels if level.term_symbol == 'P1']
+        A, centroid = excited[0].hyperfine_A, excited[0].fine_energy
+        laser_energy = centroid - A - 2 * np.pi * 5e9
+
+        # Direct construction, independent of ZeemanHyperfineSolver; basis |mJ, mI> with mJ = 1, 0, -1 and mI = 1/2, -1/2
+        Jz, Jp = np.diag([1., 0., -1.]), np.sqrt(2) * np.diag([1., 1.], 1)
+        Iz, Ip = np.diag([0.5, -0.5]), np.array([[0., 1.], [0., 0.]])
+        gJ, gI = 1.5 + 0.5 * 0.0023193, -0.4919 / 0.5 * const.m_e / const.m_p  # gJ = gL/2 + gS/2
+        mu_B = 2 * np.pi * const.value('Bohr magneton in Hz/T') * 1e-4  # rad/s per gauss
+        H = (A * (np.kron(Jz, Iz) + 0.5 * (np.kron(Jp, Ip.T) + np.kron(Jp.T, Ip)))
+             + mu_B * B * (gJ * np.kron(Jz, np.eye(2)) + gI * np.kron(np.eye(3), Iz)))
+        expected = np.linalg.inv((laser_energy - centroid) * np.eye(6) - H) / 3.
+
+        amplitudes = np.array([[compute_dipole_amplitude(ground[mi], level, q) for q in (1, 0, -1) for mi in (0.5, -0.5)] for level in excited])
+        detunings = np.array([laser_energy - level.energy for level in excited])
+        couplings = amplitudes.T @ np.diag(1. / detunings) @ amplitudes
+        np.testing.assert_allclose(couplings, expected, rtol=0., atol=1e-3 * np.max(np.abs(expected)))
+
+    def test_low_field_limit(self):
+        """At very low field the eigenstates, signs included, are those of the pure |F, mF> levels (LS and j1l2 coupling)."""
+        for species, term_symbol in (('87Rb', 'P3/2'), ('171Yb+', '[3/2]1/2')):
+            for level in AtomicStructure.from_species(species=species, term_symbols=[term_symbol], magnetic_field=1e-3).energy_levels:
+                pure = {(mj, mi): float(c) for mj, mi, c in _uncoupled_components(dataclasses.replace(level, eigenstate_components=None))}
+                for mj, mi, amplitude in level.eigenstate_components:
+                    self.assertAlmostEqual(amplitude, pure.get((_rational(mj), _rational(mi)), 0.), places=3, msg=level.name)
+
+    def test_labels_of_one_eigenstate(self):
+        """|F, mF> and |mJ, mI> labels can name one eigenstate: they give the same level, and asking for both raises."""
+        options = {'species': '171Yb+', 'term_symbols': ['S1/2'], 'magnetic_field': 5000.}
+        by_f, by_mj_mi = {'f': 1, 'mf': 0}, {'mj': 0.5, 'mi': -0.5}
+        level, same = (AtomicStructure.from_species(quantum_numbers=[label], **options).energy_levels[0] for label in (by_f, by_mj_mi))
+        self.assertAlmostEqual(level.energy, same.energy, delta=2 * np.pi * 10.)
+        np.testing.assert_allclose(level.eigenstate_components, same.eigenstate_components, atol=1e-12)
+        with self.assertRaisesRegex(IonSimError, 'same eigenstate'):
+            AtomicStructure.from_species(quantum_numbers=[by_f, by_mj_mi], **options)
 
 
 class TestDipoleAmplitude(unittest.TestCase):
