@@ -173,7 +173,7 @@ class TestFieldMixedEigenstates(unittest.TestCase):
 
     def test_labels_of_one_eigenstate(self):
         """|F, mF> and |mJ, mI> labels can name one eigenstate: they give the same level, and asking for both raises."""
-        options = {'species': '171Yb+', 'term_symbols': ['S1/2'], 'magnetic_field': 5000.}
+        options = {'species': '171Yb+', 'term_symbols': ['S1/2'], 'magnetic_field': 10000.}
         by_f, by_mj_mi = {'f': 1, 'mf': 0}, {'mj': 0.5, 'mi': -0.5}
         level, same = (AtomicStructure.from_species(quantum_numbers=[label], **options).energy_levels[0] for label in (by_f, by_mj_mi))
         self.assertAlmostEqual(level.energy, same.energy, delta=2 * np.pi * 10.)
