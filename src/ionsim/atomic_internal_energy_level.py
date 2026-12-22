@@ -21,6 +21,7 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.energy_level import EnergyLevel
 from ionsim.custom_types import Vector
 
+# TODO: add treatment of mixtures of uncoupled states 
 term_symbol_matcher = re.compile(r"^([0-9]+ )?[SPDF]?[0-9/\[\]]*$")
 def check_n_from_term_symbol(term_symbol: str, n_expected: int):
     """ Checks whether a term symbol violates internal consistency """ 
