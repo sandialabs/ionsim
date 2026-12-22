@@ -21,7 +21,6 @@ from ionsim.ionsim_error import IonSimError
 from ionsim.energy_level import EnergyLevel
 from ionsim.custom_types import Vector
 
-# TODO: add treatment of mixtures of uncoupled states 
 term_symbol_matcher = re.compile(r"^([0-9]+ )?[SPDF]?[0-9/\[\]]*$")
 def check_n_from_term_symbol(term_symbol: str, n_expected: int):
     """ Checks whether a term symbol violates internal consistency """ 
@@ -41,13 +40,19 @@ class EigenBasis(Enum):
 
 @dataclass(frozen=True, eq=False)
 class AtomicInternalEnergyLevel(EnergyLevel):
-    """An internal energy level of an atom, i.e., an energy eigenstate of the electronic and nuclear degrees of freedom."""
+    """An internal energy level of an atom, i.e., an energy eigenstate of the electronic and nuclear degrees of freedom.
+
+        eigenstate_components: an eigenstate's mI, mJ components, allowing for mixtures at intermediate magnetic fields. 
+            At intermediate magnetic fields, the level name is label only and has mixed character, which is captured by these components.  
+            - None: the level is the pure state given by its quantum numbers. 
+    """
     n: float 
     j: float
     term_symbol: str
     fine_energy: float 
     hyperfine_A: float
     alias: str | None = field(default=None, kw_only=True)
+    eigenstate_components: tuple[tuple[float, float, float], ...] | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         check_n_from_term_symbol(self.term_symbol, self.n)
@@ -394,9 +399,13 @@ def _as_rational(x: float) -> sympy.Rational:
 def _uncoupled_components(level: AtomicInternalEnergyLevel) -> list[tuple[sympy.Rational, sympy.Rational, sympy.Expr]]:
     """ Expand a level in the uncoupled basis |J, mJ> (x) |I, mI>.
 
-        Returns a list of (mj, mi, coefficient) with coefficient = <J mJ; I mI | level>, using
-        Condon-Shortley Clebsch-Gordan coefficients with J coupled before I (F = J + I).
+        Returns a list of (mj, mi, coefficient) with coefficient = <J mJ; I mI | level>: the level's
+        eigenstate_components if it has them, otherwise the pure state given by its quantum numbers, 
+        using Condon-Shortley Clebsch-Gordan coefficients with J coupled before I (F = J + I).
     """
+    if level.eigenstate_components is not None:
+        return [(_as_rational(mj), _as_rational(mi), sympy.Float(amplitude)) for mj, mi, amplitude in level.eigenstate_components]
+
     if isinstance(level, (LSFineLevel, J1L2FineLevel)):
         return [(_as_rational(level.mj), sympy.Integer(0), sympy.Integer(1))]
 
@@ -504,8 +513,8 @@ def compute_multipole_amplitude(ground_level: AtomicInternalEnergyLevel, excited
             include_J_J_prime_matrix_element=True: units of the orbital reduced matrix element <L||T^(k)||L'>, i.e. the
                 result is multiplied by <J||T^(k)||J'>/<L||T^(k)||L'> (LS-coupled levels only).
 
-        Levels are treated as pure states of their labeled basis. At fields where the label is only nominal
-        (F or mJ, mI not good quantum numbers), the true eigenstate is a superposition and this amplitude is approximate.
+        Levels with eigenstate_components (e.g. at nonzero magnetic field) are superpositions of uncoupled |mJ, mI> states, 
+            Other levels are taken as pure states of their labeled basis. The mixing of different J by the field is not included.
     """
     k = multipole_order
     if k not in (1, 2):

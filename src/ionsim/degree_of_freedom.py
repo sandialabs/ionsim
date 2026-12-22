@@ -103,7 +103,8 @@ class AtomicStructure(DegreeOfFreedom):
                 Levels are returned in the order given.
             level_aliases: Optional alias per requested level (same length as level_names / quantum_numbers).
             name: Name of the degree of freedom.
-            magnetic_field: Static magnetic field used for Zeeman shifts, in the Zeeman solver's field units (gauss by default).
+            magnetic_field: Static magnetic field, in the Zeeman solver's field units (default is gauss). It sets the levels' Zeeman
+                shifts and their eigenstates. At nonzero field, the |F, mF> or |mJ, mI> quantum numbers only label the eigenstates.
             include_sink: Append a SinkLevel (named 'sink') after the other levels, to collect population that decays to
                 states outside the simulated levels (see DissipatorSpontaneousEmission, decay_to_sink=True).
             **kwargs: Options passed to ZeemanHyperfineSolver, e.g. ``approximation``.
@@ -191,6 +192,12 @@ class AtomicStructure(DegreeOfFreedom):
             if level.name in seen_names:
                 raise IonSimError(f"Quantum numbers {raw_qn} specify the level '{level.name}', which was already requested.")
             seen_names.add(level.name)
+
+            # Two labels can resolve to one eigenstate where neither is a good label; including it twice would double count it
+            for other in levels:
+                if _is_same_eigenstate(level, other):
+                    raise IonSimError(f"Quantum numbers {raw_qn} refer to the same eigenstate as the level '{other.name}' at this magnetic "
+                                      f"field. Specify the levels of this manifold by (f, mf), or use a stronger field for (mj, mi).")
 
             if level_aliases:
                 level = replace(level, alias=level_aliases[index])
@@ -331,6 +338,15 @@ def levels_in_manifold(structure: AtomicStructure, term_symbol: str):
     return [level for level in structure.energy_levels if level.term_symbol == term_symbol]
 
 
+def _is_same_eigenstate(level: AtomicInternalEnergyLevel, other: AtomicInternalEnergyLevel) -> bool:
+    """ True if both levels are the same field-mixed eigenstate of one manifold. Eigenstates are orthonormal, so the overlap of two
+        levels' eigenstate_components is 0 or +/-1. """
+    if (level.n, level.term_symbol) != (other.n, other.term_symbol) or level.eigenstate_components is None or other.eigenstate_components is None:
+        return False
+    amplitudes = {(mj, mi): amplitude for mj, mi, amplitude in other.eigenstate_components}
+    return abs(sum(amplitude * amplitudes.get((mj, mi), 0.) for mj, mi, amplitude in level.eigenstate_components)) > 0.5
+
+
 def _make_level(level_class: type, fine_data: dict, **quantum_numbers) -> AtomicInternalEnergyLevel:
     """ Construct a level from the manifold's fine data, passing only the fields the level class declares.
 
@@ -343,7 +359,7 @@ def _make_level(level_class: type, fine_data: dict, **quantum_numbers) -> Atomic
 class _ManifoldBuilder:
     """ Builds the energy levels of one manifold (one entry of the species config file) at a given magnetic field.
 
-        Every level's external energy shift comes from `_energy_shift`, the single place to extend when other static-field
+        Every level's external energy shift and eigenstate come from `_energy_shift_and_eigenstate`, the single place to extend when other static-field
         terms (e.g. a DC light shift) are added. The Zeeman solution is computed on first use and cached, so electronic manifolds
         that contribute no levels are never diagonalized.
     """
@@ -395,23 +411,30 @@ class _ManifoldBuilder:
                                        self.species_data['mass'], self.species_data['magnetic_moment'],
                                        self.species_data['Z'], **{**options, **self.solver_kwargs})
         energy_shifts, eigenvecs = solver.solve_at_field(self.magnetic_field)
+        if hyperfine_A == 0. and self.nuclear_spin > 0. and self.j > 0. and solver.approximation is None:
+            warnings.warn(f"hyperfine_A is zero for manifold '{self.term_symbol}', so its eigenstates in a magnetic field are "
+                          f"|mJ, mI> states at any field strength. If the value is missing from the config file rather than "
+                          f"zero, the laser couplings and decay amplitudes of these levels are wrong.", stacklevel=2)
         return solver, energy_shifts, eigenvecs
 
-    def _energy_shift(self, **label) -> float:
-        """External energy shift (rad/s) of the level labeled {'f', 'mf'} or {'mj', 'mi'}.
+    def _energy_shift_and_eigenstate(self, **label) -> dict:
+        """external_energy_shift (rad/s) and eigenstate_components of the level labeled {'f', 'mf'} or {'mj', 'mi'}, as keyword
+            arguments for the level.
 
             For |F, mF> labels the hyperfine A shift is removed, since AtomicInternalEnergyLevel already includes it.
             For |mJ, mI> labels the full solver energy (Zeeman + hyperfine) is returned, since the level's
-            hyperfine_energy_shift is 0.
+            bare_energy does not include the hyperfine shift.
         """
         if self.zeeman is None:
-            return 0.
-        solver, energy_shifts, eigenvecs = self.zeeman
-        if 'mi' in label:
-            shift_hz = solver.get_state_energy_from_mjmi_pair(energy_shifts, eigenvecs, **label)
+            return {'external_energy_shift': 0.}
+        solver, energies, eigenvecs = self.zeeman
+        if 'f' in label:
+            shift_hz, components = solver.get_hyperfine_eigenstate(energies, eigenvecs, **label)
+            if solver.approximation is None:  # weak-field energies are Zeeman shifts only
+                shift_hz -= solver.hyperfine_energy_shift(label['f']).magnitude
         else:
-            shift_hz = solver.get_state_energy(energy_shifts, eigenvecs, **label, subtract_hyperfineA_shift=True)
-        return 2. * np.pi * shift_hz
+            shift_hz, components = solver.get_eigenstate_from_mjmi_pair(energies, eigenvecs, **label)
+        return {'external_energy_shift': 2. * np.pi * shift_hz, 'eigenstate_components': components}
 
     def all_levels(self) -> list[AtomicInternalEnergyLevel]:
         """Every sublevel of the manifold in the low-field basis: |J, mJ> if the nuclear spin is zero, else |F, mF>."""
@@ -422,34 +445,30 @@ class _ManifoldBuilder:
     def fine_level(self, mj: float):
         """|J, mJ> level (nuclear spin zero)."""
         # With I = 0, F = J and mF = mJ, so the solver's |F, mF> lookup gives the |J, mJ> energy.
-        shift = self._energy_shift(f=self.j, mf=mj)
+        shift = self._energy_shift_and_eigenstate(f=self.j, mf=mj)['external_energy_shift']
         return _make_level(self.FineLevel, self.fine_data, mj=mj, external_energy_shift=shift)
 
     def hyperfine_level(self, f: float, mf: float):
-        """|F, mF> level (low-field basis)."""
-        shift = self._energy_shift(f=f, mf=mf)
-        return _make_level(self.HyperfineLevel, self.fine_data, i=self.nuclear_spin, f=f, mf=mf, external_energy_shift=shift)
+        """Level labeled |F, mF> (low-field label); at nonzero field it is the field-mixed eigenstate with this label."""
+        return _make_level(self.HyperfineLevel, self.fine_data, i=self.nuclear_spin, f=f, mf=mf, **self._energy_shift_and_eigenstate(f=f, mf=mf))
 
     def uncoupled_level(self, mj: float, mi: float):
-        """|mJ, mI> level (high-field / Back-Goudsmit basis)."""
+        """Level labeled |mJ, mI> (high-field / Back-Goudsmit label); it is the field-mixed eigenstate with this label."""
         if self.zeeman is None:
             raise IonSimError(f"|mJ, mI> levels were requested for manifold '{self.term_symbol}' at zero magnetic field. "
                               f"These are not energy eigenstates at zero field; specify (f, mf) instead or set a nonzero magnetic_field.")
-        solver, _, eigenvecs = self.zeeman
+        solver, _, _ = self.zeeman
         if solver.approximation is not None:
             raise IonSimError(f"|mJ, mI> levels require the exact Zeeman solver, but approximation='{solver.approximation}' "
                               f"was requested. The weak-field approximation works in the |F, mF> basis; specify (f, mf) instead.")
 
-        # Overlap of the requested |mJ, mI> with the eigenstate the solver assigns to it. If two labels were assigned
-        # the same eigenstate, normalization forces at least one overlap <= 0.5, so this warning also catches that case.
-        # Minimum |<mJ, mI|psi>|^2 between a requested |mJ, mI> label and its assigned energy eigenstate before a warning is issued.
-        # Below this, mJ and mI are not good quantum numbers at the chosen field and the label is only nominal.
-        overlaps = np.abs(eigenvecs[solver.basis_states.index((mj, mi)), :])**2
-        max_overlap = float(np.max(overlaps))
-        if max_overlap < UNCOUPLED_OVERLAP_WARNING_THRESHOLD:
+        # Overlap |<mJ, mI|psi>|^2 of the requested |mJ, mI> with the eigenstate the solver assigns to it. Below the threshold, mJ and
+        # mI are not good quantum numbers at the chosen field and the label is only nominal.
+        state = self._energy_shift_and_eigenstate(mj=mj, mi=mi)
+        overlap = next(amplitude**2 for *numbers, amplitude in state['eigenstate_components'] if tuple(numbers) == (mj, mi))
+        if overlap < UNCOUPLED_OVERLAP_WARNING_THRESHOLD:
             warnings.warn(f"|mJ={Fraction(mj)}, mI={Fraction(mi)}> in manifold '{self.term_symbol}' at B = {self.magnetic_field} "
-                          f"has only {max_overlap:.1%} overlap with its assigned energy eigenstate; the label is nominal. "
+                          f"has only {overlap:.1%} overlap with its assigned energy eigenstate; the label is nominal. "
                           f"Consider specifying (f, mf) at this field.", stacklevel=4)
 
-        shift = self._energy_shift(mj=mj, mi=mi)
-        return _make_level(self.UncoupledLevel, self.fine_data, i=self.nuclear_spin, mj=mj, mi=mi, external_energy_shift=shift)
+        return _make_level(self.UncoupledLevel, self.fine_data, i=self.nuclear_spin, mj=mj, mi=mi, **state)

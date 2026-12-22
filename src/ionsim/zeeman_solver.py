@@ -7,6 +7,8 @@
 # http://www.apache.org/licenses/LICENSE-2.0 or in the LICENSE.md file in the root IonSim directory.
 #***************************************************************************************************
 
+from functools import cached_property
+
 import numpy as np
 from scipy import constants
 from scipy.linalg import eigh 
@@ -225,14 +227,40 @@ class ZeemanHyperfineSolver():
             - energy eigenvalues (NDArray)
             - energy eigenvectors (d x d array), i.e. each eigenvector is a vector of dimension d
 
-        Note: These energies are not in the sorted order that matches the basis states. 
-        eigh() returns energies, eigenvectors in ascending order (lowest energy first) 
+        Energies and eigenvectors are in ascending order of energy, not in the order of the basis states. The exact Hamiltonian
+        conserves mF = mJ + mI, so each mF block is diagonalized by itself: every eigenvector has a definite mF, even when
+        states with different mF are (nearly) degenerate.
         """
         H_total = self.zeeman_hamiltonian(magnetic_field)
         if self.approximation is None:
             H_total += self.hyperfine_hamiltonian() 
-        energies, eigenvectors = eigh(H_total.magnitude)
-        return energies, eigenvectors
+        H_total = H_total.magnitude
+
+        energies, eigenvectors = np.zeros(self.dim), np.zeros((self.dim, self.dim))
+        for mf in np.unique(self.basis_mf_values):
+            block = np.flatnonzero(self.basis_mf_values == mf)
+            energies[block], eigenvectors[np.ix_(block, block)] = eigh(H_total[np.ix_(block, block)])
+        order = np.argsort(energies, kind='stable')
+        return energies[order], eigenvectors[:, order]
+
+    @property
+    def basis_mf_values(self) -> NDArray:
+        """ mF of each basis state: mJ + mI, or the mF of |F, mF> for the weak field approximation. """
+        if self.approximation == 'weak field':
+            return np.array([mf for _, mf in self.basis_states])
+        return np.array([mj + mi for mj, mi in self.basis_states])
+
+    def coupled_state(self, f: float, mf: float) -> NDArray:
+        """ The pure |F, mF> state as a vector over the uncoupled basis states |mJ, mI>. """
+        return np.array([self.Clebsch_Gordan(self.j, self.i, f, mj, mi, mf) for mj, mi in self.basis_states])
+
+    @cached_property
+    def f_values_by_energy(self) -> list[float]:
+        """ The F values of the manifold in ascending order of their zero-field hyperfine energy. """
+        H = self.hyperfine_hamiltonian().magnitude
+        f_values = [float(f) for f in np.arange(np.abs(self.i - self.j), self.i + self.j + 1)]
+        states = {f: self.coupled_state(f, f) for f in f_values}
+        return sorted(f_values, key=lambda f: states[f] @ H @ states[f])
 
     def f_character(self, eigenvector: NDArray, f: float) -> float:
         """ Compute how much of |F, mF> character an eigenstate has. 
@@ -318,49 +346,32 @@ class ZeemanHyperfineSolver():
         return mj_labels, mi_labels
 
     def f_mf_labels(self, eigvectors: NDArray) -> tuple[NDArray, NDArray]:
-        """ Computes state labels |F, mF> for an energy eigenstates.
-        
-        Compute expectation of m_{F} in each eigenstate |psi> : 
-        m_{F} = < psi | m_{J} + m_{I} | psi >
+        """ Computes the labels F, mF of energy eigenstates, given in ascending order of energy as solve_at_field returns them.
 
-        Returns a 2D array of dimension N_Bfields x d 
+        F labels the zero-field state |F, mF> that an eigenstate connects to as the field is increased from zero. States with
+        the same mF do not cross, so within each mF they keep the energy order that their F values have at zero field. (The
+        F with the largest weight in the eigenstate is not a usable label: at high field several states can share it.)
+
+        eigvectors: d x d array, or N_Bfields x d x d.
+        Returns two 2D arrays of dimension N_Bfields x d: F and mF.
         """
-        if len(eigvectors.shape) == 2:
-            num_magnetic_fields = 1
-        else:
-            num_magnetic_fields = eigvectors.shape[0]
+        eigvectors = np.asarray(eigvectors)
+        if eigvectors.ndim == 2:
+            eigvectors = eigvectors[np.newaxis]
+        f_labels = np.zeros((len(eigvectors), self.dim))
+        mf_labels = np.zeros_like(f_labels)
 
-        mf_array = np.zeros((num_magnetic_fields, self.dim))
-        dominant_f = np.zeros_like(mf_array)
-        f_range = np.arange(np.abs(self.i - self.j), self.i + self.j + 1)
+        for i, vectors in enumerate(eigvectors):
+            # Every component of an eigenvector has the same mF, so the largest one gives it
+            dominant = np.argmax(np.abs(vectors), axis=0)
+            mf_labels[i] = self.basis_mf_values[dominant]
+            if self.approximation == 'weak field':
+                f_labels[i] = [self.basis_states[k][0] for k in dominant]
+                continue
+            for mf in np.unique(mf_labels[i]):
+                f_labels[i, mf_labels[i] == mf] = [f for f in self.f_values_by_energy if f >= abs(mf)]
 
-        # Compute expectation for each B-field value via a sum over eigenstates
-        for i in range(num_magnetic_fields):
-            for j in range(self.dim):
-                # j'th eigenvector:
-                if num_magnetic_fields == 1:
-                    psi = eigvectors[:, j]
-                else:
-                    psi = eigvectors[i, :, j]
-
-                mf_avg = 0.
-                if self.approximation is None :
-                    for k, (mj, mi) in enumerate(self.basis_states):
-                        mf_avg += (np.abs(psi[k])**2)*(mj + mi)
-                elif self.approximation == 'weak field' :
-                    for  k, (f, mf) in enumerate(self.basis_states):
-                        mf_avg += (np.abs(psi[k])**2)*(mf)
-
-                mf_array[i, j] = mf_avg
-                # Compute F character 
-                f_chars = {}
-                for f in f_range:
-                    f_char = self.f_character(psi, f)
-                    f_chars[f] = f_char
-                # Dominant F value: 
-                dominant_f[i,j] = max(f_chars.items(), key = lambda x: x[1])[0]
-
-        return dominant_f, mf_array
+        return f_labels, mf_labels
 
     def compute_zeeman_splitting(self, magnetic_fields: NDArray) -> dict:
         """ 
@@ -399,36 +410,46 @@ class ZeemanHyperfineSolver():
         At zero or low field, F is a good quantum number. At finite field, mf is conserved but F is not. 
         Assumes energies and eigenvectors at one magnetic field condition.
         Returns the state energy. """
-        f_values, mf_values = self.f_mf_labels(eigenvectors)
-
-        f_values = f_values[0]
-        mf_values = mf_values[0]
-
-        matching_states = []
-        requested_state = (f, mf)
-        
-        # From list of F values and mF values, map input to index for corresponding state (F,mF)
-        f_range = np.arange(np.abs(self.i - self.j), self.i + self.j + 1)
-        num_states_per_f = (2*f_range + 1).astype(int)
-        try:
-            f_indx = list(f_range).index(f)
-        except Exception as exc:
-            raise ValueError(f"Invalid F value {f}. Please choose in the range {f_range}") from exc
-         
-        approximate_states = list(zip(f_values, mf_values)) 
-        state_indx = -1
-        # mf_values lists all mF indices (for all F states considered); 
-        # When looping over mF values, make sure the mF value corresponds to the requested F state 
-        for i, value in enumerate(mf_values):
-            if (np.abs(value - mf) < tolerance) and (np.abs(f_values[i] - f) < tolerance ):
-                assert state_indx == -1 # Enforces that there is only 1 correct match 
-                state_indx = i
-        
-        if state_indx == -1:
-            raise ValueError(f"Basis state mF = {mf} not found in list of basis states: {mf_values}.")
+        state_indx = self.get_hyperfine_state_index(eigenvectors, f, mf, tolerance)
         if subtract_hyperfineA_shift:
             return (energies[state_indx]*self.internal_freq_units - self.hyperfine_energy_shift(f)).magnitude
         return energies[state_indx]
+
+    def get_hyperfine_state_index(self, eigenvectors: NDArray, f: float, mf: float, tolerance: float = 1e-6) -> int:
+        """ Index of the eigenstate labeled |F, mF> in eigenvectors (column); see f_mf_labels for the labels. """
+        f_labels, mf_labels = self.f_mf_labels(eigenvectors)
+        matches = np.flatnonzero((np.abs(f_labels[0] - f) < tolerance) & (np.abs(mf_labels[0] - mf) < tolerance))
+        if len(matches) != 1:
+            raise ValueError(f"State (F, mF) = ({f}, {mf}) not found. Allowed F values are {sorted(self.f_values_by_energy)}, with |mF| <= F.")
+        return int(matches[0])
+
+    def get_hyperfine_eigenstate(self, energies: NDArray, eigenvectors: NDArray, f: float,
+                                 mf: float) -> tuple[float, tuple[tuple[float, float, float], ...] | None]:
+        """ Energy and (mJ, mI, amplitude) components of the eigenstate labeled |F, mF>; see f_mf_labels and _eigenstate_components.
+        The components are None for the weak field approximation, whose eigenstates are the pure |F, mF> states.
+        Assumes energies and eigenvectors at one magnetic field condition. """
+        index = self.get_hyperfine_state_index(eigenvectors, f, mf)
+        if self.approximation == 'weak field':
+            return float(energies[index]), None
+        return float(energies[index]), self._eigenstate_components(eigenvectors[:, index], self.coupled_state(f, mf))
+
+    def get_eigenstate_from_mjmi_pair(self, energies: NDArray, eigenvectors: NDArray, mj: float,
+                                      mi: float) -> tuple[float, tuple[tuple[float, float, float], ...]]:
+        """ Energy and (mJ, mI, amplitude) components of the eigenstate with the largest |mj, mi> component; see _eigenstate_components.
+        Assumes energies and eigenvectors at one magnetic field condition. """
+        index = self.get_state_index_from_mjmi_pair(eigenvectors, mj, mi)
+        pure_state = np.array([float(state == (mj, mi)) for state in self.basis_states])
+        return float(energies[index]), self._eigenstate_components(eigenvectors[:, index], pure_state)
+
+    def _eigenstate_components(self, eigenvector: NDArray, pure_state: NDArray) -> tuple[tuple[float, float, float], ...]:
+        """ An eigenvector as (mJ, mI, amplitude) for each |mJ, mI> with the eigenvector's mF = mJ + mI.
+
+        The solver leaves the sign of an eigenvector arbitrary; here its overlap with pure_state, the pure state of its label, is made
+        positive, so the components go continuously to those of the pure state as it becomes exact. """
+        sign = -1. if pure_state @ eigenvector < 0. else 1.
+        mf = self.basis_mf_values[np.argmax(np.abs(eigenvector))]
+        return tuple((float(mj), float(mi), float(sign * amplitude))
+                     for (mj, mi), amplitude in zip(self.basis_states, eigenvector) if mj + mi == mf)
 
     def hyperfine_energy_shift(self, f: float):
         """The energy shift of the level from the hyperfine interaction."""
@@ -440,9 +461,13 @@ class ZeemanHyperfineSolver():
 
     def get_state_energy_from_mjmi_pair(self, energies: NDArray, eigenvectors: NDArray, mj: float, mi: float) -> float:
         """ Returns the energy for a basis angular momentum state of interest: |mj, mi> 
-        At zero or low field, F is a good quantum number. At high field, (mj, mi) are good quantum numbers/
-        Assumes energies and eigenvectors at one magnetic field condition.
-        Returns state energy. """
+            At zero or low field, F is a good quantum number. At high field, (mj, mi) are good quantum numbers/
+            Assumes energies and eigenvectors at one magnetic field condition. """
+        return energies[self.get_state_index_from_mjmi_pair(eigenvectors, mj, mi)]
+
+    def get_state_index_from_mjmi_pair(self, eigenvectors: NDArray, mj: float, mi: float) -> int:
+        """ Index (column of eigenvectors) of the eigenstate with the largest |mj, mi> component.
+            Assumes eigenvectors at one magnetic field condition. """
         assert self.approximation is None, "Error. Request energies from (mj, mi) pairs only in exact basis."
         # Get index at mj, mi pair 
         mj_states = [state[0] for state in self.basis_states]
@@ -465,8 +490,7 @@ class ZeemanHyperfineSolver():
                 best_overlap = overlap
                 best_match = i
         assert best_match != -1, "overlap with all eigenvectors is zero"
-        return energies[best_match]
-
+        return best_match
 
     @property
     def lande_gl(self):
